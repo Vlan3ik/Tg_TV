@@ -72,6 +72,11 @@ class TdSession(private val context: Context) {
     val lastPlayedKey: StateFlow<String?> = _lastPlayedKey.asStateFlow()
     private val _openedCollectionKey = MutableStateFlow<String?>(null)
     val openedCollectionKey: StateFlow<String?> = _openedCollectionKey.asStateFlow()
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+    private val _pinnedChatIds = MutableStateFlow(preferences.getStringSet("pinned_chat_ids", emptySet()).orEmpty().mapNotNull { it.toLongOrNull() }.toSet())
+    val pinnedChatIds: StateFlow<Set<Long>> = _pinnedChatIds.asStateFlow()
+    private val shelfScrollPositions = ConcurrentHashMap<String, Int>()
     private val _autoAdvance = MutableStateFlow(preferences.getBoolean("auto_advance", false))
     val autoAdvance: StateFlow<Boolean> = _autoAdvance.asStateFlow()
     private var requestedFileId: Int? = null
@@ -101,6 +106,7 @@ class TdSession(private val context: Context) {
     private val thumbnailQueue = ArrayDeque<Int>()
     private var activeThumbnailId: Int? = null
     private var streamingActive = false
+    @Volatile private var cacheOptimizationBusy = false
     private var activeStreamFileId: Int? = null
     private val thumbnailMonitor = Object()
     private val _thumbnailPaths = MutableStateFlow<Map<Int, String>>(emptyMap())
@@ -115,7 +121,7 @@ class TdSession(private val context: Context) {
             if (stillSelected) synchronized(videoLock) {
                 if (_videos.value.isEmpty()) mergeVideos(cached, replace = true) else mergeVideos(cached)
             }
-            cleanupTemporaryMedia()
+            enforceMediaCacheBudget()
         }
     }
 
@@ -126,10 +132,30 @@ class TdSession(private val context: Context) {
         }
     }
 
-    private fun cleanupTemporaryMedia() {
-        // TDLib owns its file cache. A filename is not a stable File.id, so never
-        // guess an id from a temp filename. Streaming remains range-only; cache
-        // eviction is intentionally delegated to TDLib's storage policy.
+    private fun enforceMediaCacheBudget() {
+        synchronized(this) {
+            if (streamingActive || cacheOptimizationBusy || client == null) return
+            cacheOptimizationBusy = true
+        }
+        client?.send(
+            TdApi.OptimizeStorage(
+                512L * 1024L * 1024L, -1, -1, -1,
+                arrayOf(TdApi.FileTypeVideo(), TdApi.FileTypeDocument(), TdApi.FileTypeThumbnail()),
+                longArrayOf(), longArrayOf(), false, 1000,
+            ),
+            { result ->
+                when (result) {
+                    is TdApi.StorageStatistics -> Log.i("TgVideoTv", "media-cache optimize completed: ${result.size} bytes, ${result.count} files removed")
+                    is TdApi.Error -> Log.w("TgVideoTv", "media-cache optimize failed: ${result.code} ${result.message}")
+                }
+                _thumbnailPaths.value = emptyMap()
+                cacheOptimizationBusy = false
+            },
+            { error ->
+                cacheOptimizationBusy = false
+                Log.w("TgVideoTv", "media-cache optimize transport failed", error)
+            },
+        )
     }
 
     fun start() {
@@ -206,12 +232,16 @@ class TdSession(private val context: Context) {
             _diagnostic.value = "Сессия Telegram готова. Получаем папки…"
             Log.i("TgVideoTv", "auth=ready; selectedFolder=${_selectedFolderId.value}")
             _login.value = LoginState.Ready
-            scope.launch(Dispatchers.IO) { cleanupTemporaryMedia() }
+            scope.launch(Dispatchers.IO) { enforceMediaCacheBudget() }
             // Folder membership arrives through UpdateChatFolders. A persisted folder
             // can still be synchronized immediately while TDLib warms its chat list.
             _selectedFolderId.value?.let(::syncFolder) ?: discoverConfiguredFolder()
         }
         is TdApi.AuthorizationStateWaitPassword -> _login.value = LoginState.Password(state.passwordHint)
+        is TdApi.AuthorizationStateClosed -> {
+            client = null
+            _login.value = LoginState.Waiting
+        }
         else -> Unit
     }
 
@@ -253,10 +283,9 @@ class TdSession(private val context: Context) {
     }
 
     /** Loads the next page only for one visible channel shelf. */
-    fun loadMoreChannel(channel: String) {
-        synchronized(stateLock) { chats.filterValues { it == channel }.toList() }.forEach { (chatId, title) ->
-            loadHistoryPage(chatId, title, reset = false, syncGeneration)
-        }
+    fun loadMoreChannel(chatId: Long) {
+        val title = synchronized(stateLock) { chats[chatId] } ?: return
+        loadHistoryPage(chatId, title, reset = false, syncGeneration)
     }
     fun loadThumbnail(fileId: Int) {
         if (fileId <= 0 || client == null || _thumbnailPaths.value.containsKey(fileId) || !thumbnailRequests.add(fileId)) return
@@ -557,6 +586,26 @@ class TdSession(private val context: Context) {
     }
     fun openCollection(key: String) { _openedCollectionKey.value = key }
     fun closeCollection() { _openedCollectionKey.value = null }
+    fun setSearchQuery(query: String) { _searchQuery.value = query }
+    fun shelfScrollIndex(key: String): Int = shelfScrollPositions[key] ?: 0
+    fun saveShelfScrollIndex(key: String, index: Int) { shelfScrollPositions[key] = index.coerceAtLeast(0) }
+    fun clearMediaCache() {
+        val knownIds = synchronized(videoLock) { _videos.value.flatMap { listOfNotNull(it.fileId, it.thumbnailFileId) }.distinct() }
+        knownIds.forEach { id -> client?.send(TdApi.DeleteFile(id), null, null) }
+        _thumbnailPaths.value = emptyMap()
+        enforceMediaCacheBudget()
+    }
+    fun togglePinnedChannel(chatId: Long) {
+        val next = _pinnedChatIds.value.toMutableSet().apply { if (!add(chatId)) remove(chatId) }.toSet()
+        _pinnedChatIds.value = next
+        preferences.edit().putStringSet("pinned_chat_ids", next.map(Long::toString).toSet()).apply()
+    }
+    fun logout() {
+        _login.value = LoginState.Waiting
+        client?.send(TdApi.LogOut(), { result ->
+            if (result is TdApi.Error) _login.value = LoginState.Error(result.message)
+        }, { error -> _login.value = LoginState.Error(error.message ?: "Не удалось выйти") })
+    }
     /** Blocks only the Media3 loader thread until TDLib has written this byte window. */
     data class DownloadedRange(val path: String, val size: Long)
     @Synchronized fun downloadRange(fileId: Int, offset: Long, limit: Int): DownloadedRange? {
@@ -626,7 +675,6 @@ class TdSession(private val context: Context) {
         pendingRanges.clear()
         activeStreamFileId = null
         synchronized(thumbnailQueue) { startNextThumbnailLocked() }
-        scope.launch(Dispatchers.IO) { cleanupTemporaryMedia() }
         _playRequest.value = null
     }
     fun submitTwoFactorPassword(password: String) {

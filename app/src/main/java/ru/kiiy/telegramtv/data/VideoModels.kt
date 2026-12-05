@@ -16,6 +16,7 @@ data class VideoCard(
     val albumId: Long = 0L,
     val sourceCaption: String? = null,
     val albumCaption: String? = null,
+    val pinned: Boolean = false,
 )
 
 data class VideoCollection(
@@ -23,6 +24,7 @@ data class VideoCollection(
     val title: String,
     val channel: String,
     val items: List<VideoCard>,
+    val episodeSummary: String? = null,
 ) {
     val cover: VideoCard get() = items.first()
     val isAlbum: Boolean get() = cover.albumId != 0L
@@ -44,6 +46,8 @@ fun groupVideoCollections(videos: List<VideoCard>): List<VideoCollection> = vide
                 ?: ordered.first().title,
             channel = ordered.first().channel,
             items = ordered,
+            episodeSummary = ordered.firstNotNullOfOrNull { VideoTitleFormatter.episodeSummary(it.sourceCaption) }
+                ?: ordered.firstNotNullOfOrNull { VideoTitleFormatter.episodeSummary(it.albumCaption) },
         )
     }
     .sortedByDescending { it.items.maxOf { item -> item.publishedAt } }
@@ -68,5 +72,13 @@ object VideoTitleFormatter {
                 .trim()
         }.firstOrNull { it.isNotBlank() } ?: return ""
         return kept.replace(Regex("\\s+"), " ").trim().take(120)
+    }
+
+    fun episodeSummary(value: String?): String? {
+        if (value.isNullOrBlank()) return null
+        val lines = value.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
+        return lines.drop(1).firstOrNull { line ->
+            line.contains(Regex("(?i)сер(и|ия|ии|ий)|эпизод|часть|\\d+\\s*[-–—]\\s*\\d+"))
+        }?.let(::clean)?.takeIf(String::isNotBlank)
     }
 }

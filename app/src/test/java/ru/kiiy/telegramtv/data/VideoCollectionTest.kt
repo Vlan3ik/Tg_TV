@@ -5,6 +5,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoCollectionTest {
+    @Test
+    fun explicitEpisodeRangeRemainsVisibleInCollectionTitle() {
+        val video = video(1L, 1L, 77L, "Тетрадь смерти\nСерии 33–37 + казино")
+        val collection = groupVideoCollections(listOf(video)).single()
+        assertEquals("Тетрадь смерти", collection.title)
+        assertEquals("Серии 33–37 + казино", collection.episodeSummary)
+    }
     private fun video(chat: Long, message: Long, album: Long, caption: String?, progress: Long = 0L) = VideoCard(
         chatId = chat,
         messageId = message,
