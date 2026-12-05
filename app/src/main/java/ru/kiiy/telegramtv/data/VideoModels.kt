@@ -11,6 +11,8 @@ data class VideoCard(
     val progressMs: Long = 0L,
     val completed: Boolean = false,
     val thumbnailFileId: Int? = null,
+    val folderId: Int? = null,
+    val lastViewedAt: Long = 0L,
 )
 
 enum class WatchState { NEW, IN_PROGRESS, COMPLETED }

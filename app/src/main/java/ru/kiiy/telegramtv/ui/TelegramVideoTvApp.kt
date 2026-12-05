@@ -1,8 +1,8 @@
 package ru.kiiy.telegramtv.ui
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import android.view.View
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.BorderStroke
@@ -26,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -55,6 +56,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
@@ -63,6 +66,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -70,6 +78,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.media3.common.MediaItem
+import androidx.media3.common.C
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -84,23 +95,24 @@ import kotlinx.coroutines.flow.collectLatest
 import ru.kiiy.telegramtv.data.VideoCard
 import ru.kiiy.telegramtv.td.LoginState
 import ru.kiiy.telegramtv.td.TdSession
+import ru.kiiy.telegramtv.TelegramVideoViewModel
 
+@androidx.media3.common.util.UnstableApi
 @Composable
-fun TelegramVideoTvApp(context: Context) {
-    val session = remember { TdSession(context) }
-    DisposableEffect(session) { session.start(); onDispose { session.close() } }
-    val playRequest by session.playRequest.collectAsState()
+fun TelegramVideoTvApp() {
+    val session = viewModel<TelegramVideoViewModel>().session
+    val playRequest by session.playRequest.collectAsStateWithLifecycle()
     if (playRequest != null) { PlayerScreen(playRequest!!, session, session::closePlayer); return }
-    when (val state = session.login.collectAsState().value) {
+    when (val state = session.login.collectAsStateWithLifecycle().value) {
         is LoginState.Qr -> QrLogin(state.link)
-        is LoginState.Password -> TwoFactorPassword(state.hint, state.error, session::submitTwoFactorPassword)
+        is LoginState.Password -> TwoFactorPassword(state.hint, state.error, state.submitting, session::submitTwoFactorPassword)
         LoginState.Ready -> VideoHome(session)
         is LoginState.Error -> ErrorScreen(state.message)
         else -> LoadingScreen()
     }
 }
 
-@Composable private fun TwoFactorPassword(hint: String, error: String?, submit: (String) -> Unit) = Box(Modifier.fillMaxSize().background(Color(0xff101010)), Alignment.Center) {
+@Composable private fun TwoFactorPassword(hint: String, error: String?, submitting: Boolean, submit: (String) -> Unit) = Box(Modifier.fillMaxSize().background(Color(0xff101010)), Alignment.Center) {
     var password by remember { mutableStateOf("") }
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(560.dp)) {
         Text("Пароль двухэтапной проверки", color = Color.White, style = MaterialTheme.typography.headlineSmall)
@@ -117,7 +129,7 @@ fun TelegramVideoTvApp(context: Context) {
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(18.dp))
-        Button(onClick = { submit(password); password = "" }, enabled = password.isNotBlank()) { Text("Войти") }
+        Button(onClick = { submit(password); password = "" }, enabled = password.isNotBlank() && !submitting) { Text(if (submitting) "Проверяем…" else "Войти") }
     }
 }
 
@@ -133,10 +145,12 @@ fun TelegramVideoTvApp(context: Context) {
 }
 
 @Composable private fun QrLogin(link: String) = Box(Modifier.fillMaxSize().background(Color(0xff101010)), Alignment.Center) {
+    var bitmap by remember(link) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(link) { bitmap = withContext(Dispatchers.Default) { qrBitmap(link) } }
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text("Войти в Telegram", color = Color.White, style = MaterialTheme.typography.headlineLarge)
         Spacer(Modifier.height(24.dp))
-        Image(bitmap = remember(link) { qrBitmap(link).asImageBitmap() }, contentDescription = "QR-код входа", modifier = Modifier.size(300.dp).background(Color.White).padding(10.dp))
+        bitmap?.let { Image(bitmap = it.asImageBitmap(), contentDescription = "QR-код входа", modifier = Modifier.size(300.dp).background(Color.White).padding(10.dp)) }
         Spacer(Modifier.height(20.dp))
         Text("Telegram на телефоне → Настройки → Устройства → Подключить устройство", color = Color(0xffd0d0d0))
     }
@@ -150,36 +164,49 @@ private fun qrBitmap(text: String): Bitmap {
 }
 
 @Composable private fun VideoHome(session: TdSession) {
-    val folders by session.folders.collectAsState()
-    val selectedFolderId by session.selectedFolderId.collectAsState()
-    val videos by session.videos.collectAsState()
-    val diagnostic by session.diagnostic.collectAsState()
-    val loginState by session.login.collectAsState()
-    val thumbnailPaths by session.thumbnailPaths.collectAsState()
+    val folders by session.folders.collectAsStateWithLifecycle()
+    val selectedFolderId by session.selectedFolderId.collectAsStateWithLifecycle()
+    val videos by session.videos.collectAsStateWithLifecycle()
+    val diagnostic by session.diagnostic.collectAsStateWithLifecycle()
+    val catalogState by session.catalogState.collectAsStateWithLifecycle()
+    val thumbnailPaths by session.thumbnailPaths.collectAsStateWithLifecycle()
+    val lastPlayedKey by session.lastPlayedKey.collectAsStateWithLifecycle()
+    val loginState by session.login.collectAsStateWithLifecycle()
     var showFolderChooser by remember { mutableStateOf(false) }
     LaunchedEffect(videos, loginState) {
-        videos.mapNotNull { it.thumbnailFileId }.distinct().forEach(session::loadThumbnail)
-    }
-    LaunchedEffect(loginState, selectedFolderId) {
-        if (loginState == LoginState.Ready && selectedFolderId != null) session.refresh()
+        if (loginState == LoginState.Ready) videos.mapNotNull { it.thumbnailFileId }.distinct().take(36).forEach(session::loadThumbnail)
     }
     val selectedFolderTitle = folders.firstOrNull { it.id == selectedFolderId }?.title
-    Column(Modifier.fillMaxSize().background(Color(0xff101010)).padding(top = 30.dp).verticalScroll(rememberScrollState())) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 54.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column {
-                Text("Telegram ТВ", color = Color.White, style = MaterialTheme.typography.headlineMedium)
-                Text(selectedFolderTitle?.let { "Выбрано: $it" } ?: "Выбери папку Telegram", color = Color(0xffaeb5c9), style = MaterialTheme.typography.labelLarge)
+    val continueWatching = videos.filter { it.progressMs > 0 && !it.completed }.sortedByDescending { it.lastViewedAt }
+    val newVideos = videos.filter { it.progressMs <= 0L && !it.completed }
+    val folderButtonFocus = remember { FocusRequester() }
+    BackHandler(enabled = showFolderChooser) { showFolderChooser = false }
+    LaunchedEffect(showFolderChooser) { if (!showFolderChooser) folderButtonFocus.requestFocus() }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().background(Color(0xff101010)),
+        contentPadding = PaddingValues(top = 30.dp, bottom = 40.dp),
+    ) {
+        item(key = "header") {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column {
+                    Text("Telegram ТВ", color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                    Text(selectedFolderTitle?.let { "Выбрано: $it" } ?: "Выбери папку Telegram", color = Color(0xffaeb5c9), style = MaterialTheme.typography.labelLarge)
+                }
+                Spacer(Modifier.weight(1f))
+                Button(modifier = Modifier.focusRequester(folderButtonFocus), onClick = { showFolderChooser = !showFolderChooser }) { Text("Папка") }
+                Spacer(Modifier.width(12.dp)); Button(onClick = session::refresh, enabled = selectedFolderId != null) { Text("↻ Обновить") }
             }
-            Spacer(Modifier.weight(1f))
-            Button(onClick = { showFolderChooser = !showFolderChooser }) { Text("Папка") }
-            Spacer(Modifier.width(12.dp)); Button(onClick = session::refresh, enabled = selectedFolderId != null) { Text("↻ Обновить") }
         }
-        Spacer(Modifier.height(30.dp))
-        if (showFolderChooser || selectedFolderId == null) FolderChooser(folders, selectedFolderId, { folder -> session.selectFolder(folder); showFolderChooser = false }, diagnostic)
-        else if (videos.isEmpty()) EmptyLibrary(diagnostic)
-        VideoRow("Новые видео", videos, thumbnailPaths, session::play, session::loadMoreAll)
-        videos.groupBy { it.channel }.forEach { (channel, items) -> VideoRow(channel, items, thumbnailPaths, session::play) { session.loadMoreChannel(channel) } }
-        videos.filter { it.progressMs > 0 && !it.completed }.takeIf { it.isNotEmpty() }?.let { VideoRow("Продолжить просмотр", it, thumbnailPaths, session::play, session::loadMoreAll) }
+        if (showFolderChooser || selectedFolderId == null) {
+            item(key = "folder-chooser") { FolderChooser(folders, selectedFolderId, { folder -> session.selectFolder(folder); showFolderChooser = false }, diagnostic) }
+        } else if ((catalogState is ru.kiiy.telegramtv.td.CatalogState.Error || catalogState is ru.kiiy.telegramtv.td.CatalogState.Empty) && videos.isEmpty()) {
+            item(key = "empty") { EmptyLibrary(diagnostic, session::refresh) }
+        }
+        if (continueWatching.isNotEmpty()) item(key = "continue") { VideoRow("Продолжить просмотр", continueWatching, thumbnailPaths, session::play, session::loadMoreAll, lastPlayedKey) }
+        item(key = "new") { VideoRow("Новые и непросмотренные", newVideos, thumbnailPaths, session::play, session::loadMoreAll, lastPlayedKey) }
+        videos.groupBy { it.channel }.forEach { (channel, items) ->
+            item(key = "channel:$channel") { VideoRow(channel, items, thumbnailPaths, session::play, { session.loadMoreChannel(channel) }, lastPlayedKey) }
+        }
     }
 }
 
@@ -193,15 +220,16 @@ private fun qrBitmap(text: String): Bitmap {
     }
 }
 
-@Composable private fun EmptyLibrary(diagnostic: String) = Card(Modifier.padding(horizontal = 54.dp).fillMaxWidth()) {
+@Composable private fun EmptyLibrary(diagnostic: String, onRetry: () -> Unit) = Card(Modifier.padding(horizontal = 54.dp).fillMaxWidth()) {
     Column(Modifier.padding(24.dp)) {
         Text("Выбери папку Telegram", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
         Text(diagnostic)
+        Spacer(Modifier.height(14.dp)); Button(onClick = onRetry) { Text("Повторить") }
     }
 }
 
-@Composable private fun VideoRow(title: String, videos: List<VideoCard>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onReachEnd: () -> Unit) {
+@Composable private fun VideoRow(title: String, videos: List<VideoCard>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onReachEnd: () -> Unit, lastPlayedKey: String? = null) {
     val listState = rememberLazyListState()
     LaunchedEffect(listState, videos.size) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
@@ -213,17 +241,18 @@ private fun qrBitmap(text: String): Bitmap {
         Text(title, color = Color.White, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 54.dp))
         LazyRow(state = listState, contentPadding = PaddingValues(horizontal = 54.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             itemsIndexed(videos, key = { _, video -> "${video.chatId}:${video.messageId}" }) { _, video ->
-                VideoTile(video, onPlay, thumbnailPaths[video.thumbnailFileId])
+                VideoTile(video, onPlay, thumbnailPaths[video.thumbnailFileId], videoKey(video) == lastPlayedKey && (title.startsWith("Продолжить") || title.startsWith("Новые")))
             }
         }
     }
 }
 
-@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null) {
+@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null, requestInitialFocus: Boolean = false) {
     var focused by remember { mutableStateOf(false) }
-    val bitmap by produceState<Bitmap?>(initialValue = null, thumbnailPath) {
-        value = thumbnailPath?.let { withContext(Dispatchers.IO) { BitmapFactory.decodeFile(it) } }
-    }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(requestInitialFocus) { if (requestInitialFocus) focusRequester.requestFocus() }
+    var bitmap by remember(thumbnailPath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(thumbnailPath) { bitmap = thumbnailPath?.let { ThumbnailCache.getOrLoad(it) } }
     val scale by animateFloatAsState(if (focused) 1.06f else 1f, tween(180), label = "card-scale")
     val accent = listOf(Color(0xff273b73), Color(0xff4b2d68), Color(0xff214f56), Color(0xff5b3e2d))[kotlin.math.abs(video.channel.hashCode()) % 4]
     val progress = if (video.durationSec > 0) (video.progressMs.toFloat() / (video.durationSec * 1000f)).coerceIn(0f, 1f) else 0f
@@ -232,6 +261,7 @@ private fun qrBitmap(text: String): Bitmap {
             .zIndex(if (focused) 1f else 0f)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .onFocusChanged { focused = it.isFocused }
+            .focusRequester(focusRequester)
             .focusable()
             .clickable { onPlay(video) },
         colors = CardDefaults.cardColors(containerColor = accent),
@@ -259,6 +289,17 @@ private fun qrBitmap(text: String): Bitmap {
     }
 }
 
+private fun videoKey(video: VideoCard): String = "${video.chatId}:${video.messageId}"
+
+private object ThumbnailCache {
+    private val cache = LruCache<String, Bitmap>(24)
+
+    suspend fun getOrLoad(path: String): Bitmap? {
+        cache.get(path)?.let { return it }
+        return withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path) }?.also { cache.put(path, it) }
+    }
+}
+
 private fun formatDuration(seconds: Int): String {
     if (seconds <= 0) return "Видео"
     val minutes = seconds / 60
@@ -266,25 +307,65 @@ private fun formatDuration(seconds: Int): String {
     return if (minutes >= 60) "%d:%02d:%02d".format(minutes / 60, minutes % 60, rest) else "%d:%02d".format(minutes, rest)
 }
 
+@androidx.media3.common.util.UnstableApi
 @Composable private fun PlayerScreen(request: TdSession.PlayRequest, session: TdSession, close: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var controlsVisible by remember { mutableStateOf(true) }
+    var playerError by remember { mutableStateOf<String?>(null) }
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
+    var resumeAfterStop by remember { mutableStateOf(true) }
     val player = remember(request.video.fileId) { ExoPlayer.Builder(context).build().apply {
+        setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         val source = ProgressiveMediaSource.Factory(TdRangeDataSource.Factory(session, request.video.fileId)).createMediaSource(MediaItem.fromUri("td://${request.video.fileId}"))
         setMediaSource(source); prepare(); playWhenReady = true; seekTo(request.positionMs)
     } }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) { playerError = "Не удалось воспроизвести поток" }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED && player.duration > 0) session.saveProgress(request.video, player.duration, player.duration)
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    resumeAfterStop = player.isPlaying || player.playWhenReady
+                    if (player.duration > 0) session.saveProgress(request.video, player.currentPosition, player.duration)
+                    player.pause()
+                }
+                Lifecycle.Event.ON_START -> if (playerError == null && resumeAfterStop) player.playWhenReady = true
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(Unit) {
+        val window = (context as? android.app.Activity)?.window
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
     LaunchedEffect(player) {
         while (true) {
             kotlinx.coroutines.delay(5000)
-            session.saveProgress(request.video, player.currentPosition, player.duration)
+            if (player.duration > 0) session.saveProgress(request.video, player.currentPosition, player.duration)
         }
     }
-    DisposableEffect(player) { onDispose { session.saveProgress(request.video, player.currentPosition, player.duration); player.release() } }
-    BackHandler { session.saveProgress(request.video, player.currentPosition, player.duration); close() }
+    DisposableEffect(player) { onDispose { if (player.duration > 0) session.saveProgress(request.video, player.currentPosition, player.duration); player.release() } }
+    BackHandler {
+        if (controlsVisible) { playerView?.hideController(); controlsVisible = false }
+        else { if (player.duration > 0) session.saveProgress(request.video, player.currentPosition, player.duration); close() }
+    }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { viewContext ->
                 PlayerView(viewContext).apply {
+                    playerView = this
                     this.player = player
                     useController = true
                     controllerShowTimeoutMs = 4000
@@ -294,6 +375,18 @@ private fun formatDuration(seconds: Int): String {
             },
             modifier = Modifier.fillMaxSize(),
         )
+        if (playerError != null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(playerError!!, color = Color.White, style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = { playerError = null; player.prepare(); player.playWhenReady = true }) { Text("Повторить") }
+                        Button(onClick = close) { Text("Назад") }
+                    }
+                }
+            }
+        }
         AnimatedVisibility(visible = controlsVisible, enter = fadeIn(tween(160)), exit = fadeOut(tween(220)), modifier = Modifier.align(Alignment.TopCenter)) {
             Text(request.video.title, color = Color.White, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 34.dp).padding(horizontal = 230.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }

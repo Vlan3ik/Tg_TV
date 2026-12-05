@@ -1,65 +1,114 @@
 package ru.kiiy.telegramtv.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import android.content.ContentValues
+import java.util.concurrent.Executors
 
-data class SavedWatchProgress(val positionMs: Long, val completed: Boolean)
+data class SavedWatchProgress(val positionMs: Long, val completed: Boolean, val lastViewedAt: Long = 0L)
 
-/** Local-only index. Telegram folders and pins are never changed by this database. */
-class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 1) {
+/** Local metadata and progress store. Telegram media itself is never persisted here. */
+class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 4) {
+    private val writeExecutor = Executors.newSingleThreadExecutor()
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE videos (
             chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, channel_title TEXT NOT NULL,
             title TEXT NOT NULL, published_at INTEGER NOT NULL, duration_sec INTEGER NOT NULL,
-            file_id INTEGER NOT NULL, thumbnail_file_id INTEGER, watch_state TEXT NOT NULL DEFAULT 'NEW',
-            position_ms INTEGER NOT NULL DEFAULT 0, completed INTEGER NOT NULL DEFAULT 0,
-            last_started_at INTEGER, PRIMARY KEY(chat_id, message_id))""")
+            file_id INTEGER NOT NULL, thumbnail_file_id INTEGER, folder_id INTEGER,
+            watch_state TEXT NOT NULL DEFAULT 'NEW', position_ms INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0, last_started_at INTEGER,
+            last_viewed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, message_id))""")
         db.execSQL("CREATE INDEX videos_by_published ON videos(published_at DESC)")
-        db.execSQL("CREATE INDEX videos_by_state ON videos(watch_state, last_started_at DESC)")
+        db.execSQL("CREATE INDEX videos_by_state ON videos(watch_state, last_viewed_at DESC)")
+        db.execSQL("CREATE INDEX videos_by_folder ON videos(folder_id, published_at DESC)")
+        db.execSQL("CREATE TABLE video_folders (folder_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(folder_id, chat_id, message_id))")
+        db.execSQL("CREATE INDEX video_folders_by_video ON video_folders(chat_id, message_id)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
-    fun upsert(video: VideoCard) {
-        writableDatabase.insertWithOnConflict("videos", null, ContentValues().apply {
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE videos ADD COLUMN folder_id INTEGER")
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE videos ADD COLUMN last_viewed_at INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("CREATE INDEX IF NOT EXISTS videos_by_folder ON videos(folder_id, published_at DESC)")
+        }
+        if (oldVersion < 4) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS video_folders (folder_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(folder_id, chat_id, message_id))")
+            db.execSQL("CREATE INDEX IF NOT EXISTS video_folders_by_video ON video_folders(chat_id, message_id)")
+            db.execSQL("INSERT OR IGNORE INTO video_folders(folder_id, chat_id, message_id) SELECT folder_id, chat_id, message_id FROM videos WHERE folder_id IS NOT NULL")
+        }
+    }
+
+    @Synchronized fun upsert(video: VideoCard) {
+        val values = ContentValues().apply {
             put("chat_id", video.chatId); put("message_id", video.messageId)
             put("channel_title", video.channel); put("title", video.title)
             put("published_at", video.publishedAt); put("duration_sec", video.durationSec)
-            put("file_id", video.fileId); video.thumbnailFileId?.let { put("thumbnail_file_id", it) }
-        }, SQLiteDatabase.CONFLICT_IGNORE)
-        writableDatabase.update("videos", ContentValues().apply {
-            put("channel_title", video.channel); put("title", video.title)
-            put("published_at", video.publishedAt); put("duration_sec", video.durationSec)
-            put("file_id", video.fileId); video.thumbnailFileId?.let { put("thumbnail_file_id", it) }
-        }, "chat_id=? AND message_id=?", arrayOf(video.chatId.toString(), video.messageId.toString()))
+            put("file_id", video.fileId); putNullable("thumbnail_file_id", video.thumbnailFileId)
+            putNullable("folder_id", video.folderId)
+        }
+        writableDatabase.insertWithOnConflict("videos", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        writableDatabase.update("videos", values, "chat_id=? AND message_id=?", arrayOf(video.chatId.toString(), video.messageId.toString()))
+        video.folderId?.let { folderId ->
+            writableDatabase.insertWithOnConflict("video_folders", null, ContentValues().apply {
+                put("folder_id", folderId); put("chat_id", video.chatId); put("message_id", video.messageId)
+            }, SQLiteDatabase.CONFLICT_IGNORE)
+        }
     }
 
-    fun progress(chatId: Long, messageId: Long): SavedWatchProgress? = readableDatabase.query(
-        "videos", arrayOf("position_ms", "completed"), "chat_id=? AND message_id=?",
-        arrayOf(chatId.toString(), messageId.toString()), null, null, null
-    ).use { cursor -> if (!cursor.moveToFirst()) null else SavedWatchProgress(cursor.getLong(0), cursor.getInt(1) != 0) }
+    @Synchronized fun progress(chatId: Long, messageId: Long): SavedWatchProgress? = readableDatabase.query(
+        "videos", arrayOf("position_ms", "completed", "last_viewed_at"), "chat_id=? AND message_id=?",
+        arrayOf(chatId.toString(), messageId.toString()), null, null, null,
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) null else SavedWatchProgress(cursor.getLong(0), cursor.getInt(1) != 0, cursor.getLong(2))
+    }
 
-    fun loadVideos(): List<VideoCard> = readableDatabase.query(
-        "videos", arrayOf("chat_id", "message_id", "channel_title", "title", "published_at", "duration_sec", "file_id", "thumbnail_file_id", "position_ms", "completed"),
-        null, null, null, null, "published_at DESC"
+    @Synchronized fun loadVideos(folderId: Int?): List<VideoCard> = readableDatabase.query(
+        "videos",
+        arrayOf("chat_id", "message_id", "channel_title", "title", "published_at", "duration_sec", "file_id", "thumbnail_file_id", "folder_id", "position_ms", "completed", "last_viewed_at"),
+        folderId?.let { "EXISTS (SELECT 1 FROM video_folders vf WHERE vf.folder_id=? AND vf.chat_id=videos.chat_id AND vf.message_id=videos.message_id)" }, folderId?.let { arrayOf(it.toString()) }, null, null, "published_at DESC",
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) add(VideoCard(
                 chatId = cursor.getLong(0), messageId = cursor.getLong(1), channel = cursor.getString(2),
                 title = cursor.getString(3), publishedAt = cursor.getLong(4), durationSec = cursor.getInt(5),
-                fileId = cursor.getInt(6), thumbnailFileId = if (cursor.isNull(7)) null else cursor.getInt(7),
-                progressMs = cursor.getLong(8), completed = cursor.getInt(9) != 0,
+                fileId = cursor.getInt(6), thumbnailFileId = cursor.getIntOrNull(7), folderId = folderId ?: cursor.getIntOrNull(8),
+                progressMs = cursor.getLong(9), completed = cursor.getInt(10) != 0, lastViewedAt = cursor.getLong(11),
             ))
         }
     }
 
     fun saveProgress(video: VideoCard, positionMs: Long, completed: Boolean) {
-        upsert(video)
-        writableDatabase.update("videos", ContentValues().apply {
-            put("position_ms", positionMs); put("completed", if (completed) 1 else 0)
-            put("watch_state", if (completed) "COMPLETED" else if (positionMs > 0) "IN_PROGRESS" else "NEW")
-            put("last_started_at", System.currentTimeMillis())
-        }, "chat_id=? AND message_id=?", arrayOf(video.chatId.toString(), video.messageId.toString()))
+        val now = System.currentTimeMillis()
+        writeExecutor.execute {
+            synchronized(this) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    upsert(video)
+                    db.update("videos", ContentValues().apply {
+                        put("position_ms", positionMs.coerceAtLeast(0L))
+                        put("completed", if (completed) 1 else 0)
+                        put("watch_state", if (completed) "COMPLETED" else if (positionMs > 0) "IN_PROGRESS" else "NEW")
+                        put("last_started_at", now); put("last_viewed_at", now)
+                    }, "chat_id=? AND message_id=?", arrayOf(video.chatId.toString(), video.messageId.toString()))
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
+            }
+        }
     }
+
+    fun deleteVideo(chatId: Long, messageId: Long) {
+        writeExecutor.execute { synchronized(this) { writableDatabase.delete("videos", "chat_id=? AND message_id=?", arrayOf(chatId.toString(), messageId.toString())) } }
+    }
+
+    override fun close() {
+        writeExecutor.shutdown()
+        try { writeExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        super.close()
+    }
+
+    private fun ContentValues.putNullable(key: String, value: Int?) { if (value == null) putNull(key) else put(key, value) }
+    private fun android.database.Cursor.getIntOrNull(index: Int): Int? = if (isNull(index)) null else getInt(index)
 }
