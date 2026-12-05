@@ -206,9 +206,6 @@ private fun qrBitmap(text: String): Bitmap {
     val drawerHomeFocus = remember { FocusRequester() }
     var showFolderChooser by remember { mutableStateOf(false) }
     var chooserWasOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(videos, loginState) {
-        if (loginState == LoginState.Ready) videos.mapNotNull { it.thumbnailFileId }.distinct().take(36).forEach(session::loadThumbnail)
-    }
     val selectedFolderTitle = folders.firstOrNull { it.id == selectedFolderId }?.title
     val allCollections = groupVideoCollections(videos)
     val continueCollections = allCollections.filter { collection -> collection.items.any { it.progressMs > 0L && !it.completed } }
@@ -223,6 +220,15 @@ private fun qrBitmap(text: String): Bitmap {
         VideoCollection("favorite:${videoKey(video)}", video.title, video.channel, listOf(video), null)
     }
     val playlistCollections = groupSeriesPlaylists(allCollections).map { it.asCollection() }
+    val visibleCollections = when (selectedSection) {
+        HomeSection.PLAYLISTS -> playlistCollections
+        HomeSection.FAVORITES -> favoriteCollections
+        HomeSection.HOME -> allCollections
+    }
+    val visibleThumbnailIds = visibleCollections.mapNotNull { it.cover.thumbnailFileId }.distinct()
+    LaunchedEffect(visibleThumbnailIds, loginState) {
+        if (loginState == LoginState.Ready) visibleThumbnailIds.forEach(session::loadThumbnail)
+    }
     val channelGroups = videos.groupBy { it.chatId }.toList().sortedWith(compareByDescending<Pair<Long, List<VideoCard>>> { pinnedChatIds.contains(it.first) }.thenBy { it.second.first().channel })
     val logicalShelfKeys = if (normalizedQuery.isNotBlank()) listOf("search") else buildList {
         if (continueCollections.isNotEmpty()) add("continue")
@@ -452,7 +458,6 @@ private class ShelfNavigation {
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocused() }
             .focusRequester(focusRequester)
-            .focusable()
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && (event.key == Key.DirectionDown || event.key == Key.DirectionUp)) onDirection(event.key == Key.DirectionDown)
                 else if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionLeft) { onOpenDrawer(); true }
@@ -468,12 +473,15 @@ private class ShelfNavigation {
             Column(Modifier.fillMaxSize().padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White.copy(alpha = .18f)), Alignment.Center) { Text("▶", color = Color.White) }
-                    Spacer(Modifier.width(10.dp)); Text(formatDuration(video.durationSec), color = Color(0xffe6e9f4), style = MaterialTheme.typography.labelMedium)
-                    if (collectionSize > 1) { Spacer(Modifier.width(12.dp)); Text("$collectionSize видео", color = Color.White, style = MaterialTheme.typography.labelMedium) }
+                    if (collectionSize == 1) {
+                        Spacer(Modifier.width(10.dp)); Text(formatDuration(video.durationSec), color = Color(0xffe6e9f4), style = MaterialTheme.typography.labelMedium)
+                    } else {
+                        Spacer(Modifier.width(12.dp)); Text("$collectionSize видео", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                    }
                 }
                 Spacer(Modifier.weight(1f))
-                Text(displayTitle, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                displaySubtitle?.let { Text(it, color = Color(0xffded8ff), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium) }
+                Text(displayTitle, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                displaySubtitle?.takeIf { it.isNotBlank() }?.let { Text(it, color = Color(0xffded8ff), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium) }
                 Spacer(Modifier.height(6.dp)); Text(video.channel, color = Color(0xffc2c7d8), style = MaterialTheme.typography.labelMedium)
                 if (progress > 0f) {
                     Spacer(Modifier.height(9.dp))
@@ -528,7 +536,6 @@ private class ShelfNavigation {
                 modifier = Modifier.fillMaxWidth()
                     .onFocusChanged { focused = it.isFocused }
                     .focusRequester(itemFocusRequester)
-                    .focusable()
                     .clickable { session.play(video, collection.items, collection.items.indexOf(video)) },
                 colors = CardDefaults.cardColors(containerColor = Color(0xff171b27)),
                 border = if (focused) BorderStroke(3.dp, Color(0xffb7a7ff)) else null,

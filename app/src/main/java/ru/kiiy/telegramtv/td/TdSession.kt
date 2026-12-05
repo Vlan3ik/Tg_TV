@@ -52,7 +52,9 @@ class TdSession(private val context: Context) {
     private val _folders = MutableStateFlow<List<Folder>>(emptyList())
     val folders: StateFlow<List<Folder>> = _folders.asStateFlow()
     private val preferences = context.getSharedPreferences("library", Context.MODE_PRIVATE)
-    private val _selectedFolderId = MutableStateFlow(preferences.getInt("folder_id", -1).takeIf { it >= 0 })
+    private val activeAccountKey = preferences.getLong("account_id", 0L)
+    private val activeDatabaseName = "video-library-$activeAccountKey.db".takeIf { activeAccountKey > 0L && context.getDatabasePath(it).exists() } ?: "video-library.db"
+    private val _selectedFolderId = MutableStateFlow(preferences.getInt("folder_id_$activeAccountKey", preferences.getInt("folder_id", -1)).takeIf { it >= 0 })
     val selectedFolderId: StateFlow<Int?> = _selectedFolderId.asStateFlow()
     private val _videos = MutableStateFlow<List<VideoCard>>(emptyList())
     val videos: StateFlow<List<VideoCard>> = _videos.asStateFlow()
@@ -72,18 +74,18 @@ class TdSession(private val context: Context) {
     val lastPlayedKey: StateFlow<String?> = _lastPlayedKey.asStateFlow()
     private val _openedCollectionKey = MutableStateFlow<String?>(null)
     val openedCollectionKey: StateFlow<String?> = _openedCollectionKey.asStateFlow()
-    private val _homeSection = MutableStateFlow(preferences.getString("home_section", "home") ?: "home")
+    private val _homeSection = MutableStateFlow(preferences.getString("home_section_$activeAccountKey", preferences.getString("home_section", "home")) ?: "home")
     val homeSection: StateFlow<String> = _homeSection.asStateFlow()
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
-    private val _pinnedChatIds = MutableStateFlow(preferences.getStringSet("pinned_chat_ids", emptySet()).orEmpty().mapNotNull { it.toLongOrNull() }.toSet())
+    private val _pinnedChatIds = MutableStateFlow(preferences.getStringSet("pinned_chat_ids_$activeAccountKey", preferences.getStringSet("pinned_chat_ids", emptySet())).orEmpty().mapNotNull { it.toLongOrNull() }.toSet())
     val pinnedChatIds: StateFlow<Set<Long>> = _pinnedChatIds.asStateFlow()
-    private val _accountId = MutableStateFlow(preferences.getLong("account_id", 0L))
+    private val _accountId = MutableStateFlow(activeAccountKey)
     private val _favoriteKeys = MutableStateFlow<Set<String>>(emptySet())
     val favoriteKeys: StateFlow<Set<String>> = _favoriteKeys.asStateFlow()
     private val shelfScrollPositions = ConcurrentHashMap<String, Int>()
     private val shelfFocusKeys = ConcurrentHashMap<String, String>()
-    private val _autoAdvance = MutableStateFlow(preferences.getBoolean("auto_advance", false))
+    private val _autoAdvance = MutableStateFlow(preferences.getBoolean("auto_advance_$activeAccountKey", preferences.getBoolean("auto_advance", false)))
     val autoAdvance: StateFlow<Boolean> = _autoAdvance.asStateFlow()
     private var requestedFileId: Int? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -99,7 +101,7 @@ class TdSession(private val context: Context) {
     private val historyCursors = mutableMapOf<Long, HistoryCursor>()
     private var syncGeneration = 0
     private var client: Client? = null
-    private val library = LibraryStore(context)
+    private val library = LibraryStore(context, activeDatabaseName)
     private data class PendingRange(
         val offset: Long,
         val limit: Int,
@@ -118,7 +120,10 @@ class TdSession(private val context: Context) {
     private val _thumbnailPaths = MutableStateFlow<Map<Int, String>>(emptyMap())
     val thumbnailPaths: StateFlow<Map<Int, String>> = _thumbnailPaths.asStateFlow()
 
-    init { loadCachedCatalog(_selectedFolderId.value) }
+    init {
+        _favoriteKeys.value = library.loadFavoriteKeys(activeAccountKey)
+        loadCachedCatalog(_selectedFolderId.value)
+    }
 
     private fun loadCachedCatalog(folderId: Int?) {
         scope.launch {
@@ -241,12 +246,8 @@ class TdSession(private val context: Context) {
             client?.send(TdApi.GetMe(), { result ->
                 val user = result as? TdApi.User ?: return@send
                 _accountId.value = user.id
-                preferences.edit().putLong("account_id", user.id).apply()
                 scope.launch(Dispatchers.IO) { _favoriteKeys.value = library.loadFavoriteKeys(user.id) }
             }, { error -> Log.w("TgVideoTv", "get account failed", error) })
-            scope.launch(Dispatchers.IO) { enforceMediaCacheBudget() }
-            // Folder membership arrives through UpdateChatFolders. A persisted folder
-            // can still be synchronized immediately while TDLib warms its chat list.
             _selectedFolderId.value?.let(::syncFolder) ?: discoverConfiguredFolder()
         }
         is TdApi.AuthorizationStateWaitPassword -> _login.value = LoginState.Password(state.passwordHint)
@@ -259,7 +260,7 @@ class TdSession(private val context: Context) {
 
     private fun send(request: TdApi.Function<*>) { client?.send(request, { result -> if (result is TdApi.Error) _login.value = LoginState.Error(result.message) }, { error -> _login.value = LoginState.Error(error.message ?: "Ошибка TDLib") }) }
     fun selectFolder(folder: Folder) {
-        preferences.edit().putInt("folder_id", folder.id).apply()
+        preferences.edit().putInt("folder_id_${_accountId.value}", folder.id).apply()
         _selectedFolderId.value = folder.id
         synchronized(stateLock) {
             chats.clear()
@@ -594,13 +595,13 @@ class TdSession(private val context: Context) {
     fun toggleAutoAdvance() {
         val next = !_autoAdvance.value
         _autoAdvance.value = next
-        preferences.edit().putBoolean("auto_advance", next).apply()
+        preferences.edit().putBoolean("auto_advance_${_accountId.value}", next).apply()
     }
     fun openCollection(key: String) { _openedCollectionKey.value = key }
     fun closeCollection() { _openedCollectionKey.value = null }
     fun setHomeSection(section: String) {
         _homeSection.value = section
-        preferences.edit().putString("home_section", section).apply()
+        preferences.edit().putString("home_section_${_accountId.value}", section).apply()
     }
     fun setSearchQuery(query: String) { _searchQuery.value = query }
     fun shelfScrollIndex(key: String): Int = shelfScrollPositions[key] ?: 0
@@ -616,7 +617,7 @@ class TdSession(private val context: Context) {
     fun togglePinnedChannel(chatId: Long) {
         val next = _pinnedChatIds.value.toMutableSet().apply { if (!add(chatId)) remove(chatId) }.toSet()
         _pinnedChatIds.value = next
-        preferences.edit().putStringSet("pinned_chat_ids", next.map(Long::toString).toSet()).apply()
+        preferences.edit().putStringSet("pinned_chat_ids_${_accountId.value}", next.map(Long::toString).toSet()).apply()
     }
     fun isFavorite(video: VideoCard): Boolean = _favoriteKeys.value.contains(videoKey(video))
     fun toggleFavorite(video: VideoCard) {

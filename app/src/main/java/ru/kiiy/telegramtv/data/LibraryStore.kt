@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 data class SavedWatchProgress(val positionMs: Long, val completed: Boolean, val lastViewedAt: Long = 0L)
 
 /** Local metadata and progress store. Telegram media itself is never persisted here. */
-class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 9) {
+class LibraryStore(context: Context, databaseName: String = "video-library.db") : SQLiteOpenHelper(context, databaseName, null, 9) {
     private val writeExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(db: SQLiteDatabase) {
