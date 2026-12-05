@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
@@ -298,13 +299,13 @@ private fun qrBitmap(text: String): Bitmap {
     ) {
         item(key = "header") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = { drawerOpen = true }) { Text("☰") }
+                Spacer(Modifier.width(18.dp))
                 Column {
                     Text("Telegram ТВ", color = Color.White, style = MaterialTheme.typography.headlineMedium)
                     Text(selectedFolderTitle?.let { "Выбрано: $it" } ?: "Выбери папку Telegram", color = Color(0xffaeb5c9), style = MaterialTheme.typography.labelLarge)
                 }
                 Spacer(Modifier.weight(1f))
-                Button(onClick = { drawerOpen = true }) { Text("☰") }
-                Spacer(Modifier.width(10.dp))
                 OutlinedTextField(value = searchQuery, onValueChange = session::setSearchQuery, singleLine = true, placeholder = { Text("Поиск") }, modifier = Modifier.width(330.dp))
                 Spacer(Modifier.width(14.dp))
                 Button(modifier = Modifier.focusRequester(folderButtonFocus), onClick = { showFolderChooser = !showFolderChooser }) { Text("Папка") }
@@ -349,9 +350,21 @@ private fun qrBitmap(text: String): Bitmap {
         }, colors = CardDefaults.cardColors(containerColor = Color(0xff171b27))) {
             Column(Modifier.fillMaxHeight().padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Навигация", color = Color.White, style = MaterialTheme.typography.headlineSmall)
-                Button(modifier = Modifier.focusRequester(drawerHomeFocus), onClick = { drawerReturn = null; session.setHomeSection("home"); drawerOpen = false }) { Text(if (selectedSection == HomeSection.HOME) "✓ Главная" else "Главная") }
-                Button(onClick = { drawerReturn = null; session.setHomeSection("playlists"); drawerOpen = false }) { Text(if (selectedSection == HomeSection.PLAYLISTS) "✓ Плейлисты" else "Плейлисты") }
-                Button(onClick = { drawerReturn = null; session.setHomeSection("favorites"); drawerOpen = false }) { Text(if (selectedSection == HomeSection.FAVORITES) "✓ Избранное" else "Избранное") }
+                Button(
+                    modifier = Modifier.fillMaxWidth().focusRequester(drawerHomeFocus),
+                    colors = if (selectedSection == HomeSection.HOME) ButtonDefaults.buttonColors(containerColor = Color(0xff5b4aa8)) else ButtonDefaults.buttonColors(),
+                    onClick = { drawerReturn = null; session.setHomeSection("home"); drawerOpen = false },
+                ) { Text(if (selectedSection == HomeSection.HOME) "✓ Главная" else "Главная") }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = if (selectedSection == HomeSection.PLAYLISTS) ButtonDefaults.buttonColors(containerColor = Color(0xff5b4aa8)) else ButtonDefaults.buttonColors(),
+                    onClick = { drawerReturn = null; session.setHomeSection("playlists"); drawerOpen = false },
+                ) { Text(if (selectedSection == HomeSection.PLAYLISTS) "✓ Плейлисты" else "Плейлисты") }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = if (selectedSection == HomeSection.FAVORITES) ButtonDefaults.buttonColors(containerColor = Color(0xff5b4aa8)) else ButtonDefaults.buttonColors(),
+                    onClick = { drawerReturn = null; session.setHomeSection("favorites"); drawerOpen = false },
+                ) { Text(if (selectedSection == HomeSection.FAVORITES) "✓ Избранное" else "Избранное") }
             }
         }
     }
