@@ -15,10 +15,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(
-                primary = Color(0xffb7a7ff), onPrimary = Color(0xff1a1230),
-                secondary = Color(0xff9ed8d2), background = Color(0xff090b10), surface = Color(0xff151823),
-            )) { TelegramVideoTvApp() }
+            ru.kiiy.telegramtv.ui.TelegramTvTheme { TelegramVideoTvApp() }
         }
     }
 }

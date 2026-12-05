@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 data class SavedWatchProgress(val positionMs: Long, val completed: Boolean, val lastViewedAt: Long = 0L)
 
 /** Local metadata and progress store. Telegram media itself is never persisted here. */
-class LibraryStore(context: Context, databaseName: String = "video-library.db") : SQLiteOpenHelper(context, databaseName, null, 9) {
+class LibraryStore(context: Context, databaseName: String = "video-library.db") : SQLiteOpenHelper(context, databaseName, null, 10) {
     private val writeExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -19,7 +19,7 @@ class LibraryStore(context: Context, databaseName: String = "video-library.db") 
             file_id INTEGER NOT NULL, thumbnail_file_id INTEGER, folder_id INTEGER,
             watch_state TEXT NOT NULL DEFAULT 'NEW', position_ms INTEGER NOT NULL DEFAULT 0,
             completed INTEGER NOT NULL DEFAULT 0, last_started_at INTEGER,
-            album_id INTEGER NOT NULL DEFAULT 0, source_caption TEXT, album_caption TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+            album_id INTEGER NOT NULL DEFAULT 0, source_file_name TEXT, source_caption TEXT, album_caption TEXT, pinned INTEGER NOT NULL DEFAULT 0,
             last_viewed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, message_id))""")
         db.execSQL("CREATE INDEX videos_by_published ON videos(published_at DESC)")
         db.execSQL("CREATE INDEX videos_by_state ON videos(watch_state, last_viewed_at DESC)")
@@ -44,6 +44,7 @@ class LibraryStore(context: Context, databaseName: String = "video-library.db") 
         if (oldVersion < 6) db.execSQL("ALTER TABLE videos ADD COLUMN source_caption TEXT")
         if (oldVersion < 7) db.execSQL("ALTER TABLE videos ADD COLUMN album_caption TEXT")
         if (oldVersion < 8) db.execSQL("ALTER TABLE videos ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 10) db.execSQL("ALTER TABLE videos ADD COLUMN source_file_name TEXT")
         if (oldVersion < 9) db.execSQL("CREATE TABLE IF NOT EXISTS favorites (account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY(account_id, chat_id, message_id))")
     }
 
@@ -55,6 +56,7 @@ class LibraryStore(context: Context, databaseName: String = "video-library.db") 
             put("file_id", video.fileId); putNullable("thumbnail_file_id", video.thumbnailFileId)
             putNullable("folder_id", video.folderId)
             put("album_id", video.albumId)
+            putNullable("source_file_name", video.sourceFileName)
             putNullable("source_caption", video.sourceCaption)
             putNullable("album_caption", video.albumCaption)
             put("pinned", if (video.pinned) 1 else 0)
@@ -78,7 +80,7 @@ class LibraryStore(context: Context, databaseName: String = "video-library.db") 
 
     @Synchronized fun loadVideos(folderId: Int?): List<VideoCard> = readableDatabase.query(
         "videos",
-        arrayOf("chat_id", "message_id", "channel_title", "title", "published_at", "duration_sec", "file_id", "thumbnail_file_id", "folder_id", "position_ms", "completed", "last_viewed_at", "album_id", "source_caption", "album_caption", "pinned"),
+        arrayOf("chat_id", "message_id", "channel_title", "title", "published_at", "duration_sec", "file_id", "thumbnail_file_id", "folder_id", "position_ms", "completed", "last_viewed_at", "album_id", "source_caption", "album_caption", "pinned", "source_file_name"),
         folderId?.let { "EXISTS (SELECT 1 FROM video_folders vf WHERE vf.folder_id=? AND vf.chat_id=videos.chat_id AND vf.message_id=videos.message_id)" }, folderId?.let { arrayOf(it.toString()) }, null, null, "published_at DESC",
     ).use { cursor ->
         buildList {
@@ -86,7 +88,7 @@ class LibraryStore(context: Context, databaseName: String = "video-library.db") 
                 chatId = cursor.getLong(0), messageId = cursor.getLong(1), channel = cursor.getString(2),
                 title = cursor.getString(3), publishedAt = cursor.getLong(4), durationSec = cursor.getInt(5),
                 fileId = cursor.getInt(6), thumbnailFileId = cursor.getIntOrNull(7), folderId = folderId ?: cursor.getIntOrNull(8),
-                progressMs = cursor.getLong(9), completed = cursor.getInt(10) != 0, lastViewedAt = cursor.getLong(11), albumId = cursor.getLong(12), sourceCaption = cursor.getStringOrNull(13), albumCaption = cursor.getStringOrNull(14), pinned = cursor.getInt(15) != 0,
+                progressMs = cursor.getLong(9), completed = cursor.getInt(10) != 0, lastViewedAt = cursor.getLong(11), albumId = cursor.getLong(12), sourceCaption = cursor.getStringOrNull(13), albumCaption = cursor.getStringOrNull(14), pinned = cursor.getInt(15) != 0, sourceFileName = cursor.getStringOrNull(16),
             ))
         }
     }

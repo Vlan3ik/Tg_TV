@@ -6,6 +6,8 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -112,7 +114,9 @@ class TdSession(private val context: Context) {
     private val pendingRanges = ConcurrentHashMap<Int, PendingRange>()
     private val thumbnailRequests = ConcurrentHashMap.newKeySet<Int>()
     private val thumbnailQueue = ArrayDeque<Int>()
-    private var activeThumbnailId: Int? = null
+    @Volatile private var activeThumbnailId: Int? = null
+    private var thumbnailGeneration = 0L
+    private val invalidThumbnailCounts = ConcurrentHashMap<Int, Int>()
     private var streamingActive = false
     @Volatile private var cacheOptimizationBusy = false
     private var activeStreamFileId: Int? = null
@@ -159,7 +163,7 @@ class TdSession(private val context: Context) {
                     is TdApi.StorageStatistics -> Log.i("TgVideoTv", "media-cache optimize completed: ${result.size} bytes, ${result.count} files removed")
                     is TdApi.Error -> Log.w("TgVideoTv", "media-cache optimize failed: ${result.code} ${result.message}")
                 }
-                _thumbnailPaths.value = emptyMap()
+                _thumbnailPaths.update { paths -> paths.filterValues { File(it).isFile && File(it).length() > 0L } }
                 cacheOptimizationBusy = false
             },
             { error ->
@@ -222,9 +226,14 @@ class TdSession(private val context: Context) {
                 if (update.file.id == requestedFileId) {
                     Log.i("TgVideoTv", "stream: update file=${update.file.id} size=${update.file.size} path=${local.path} localSize=$localSize prefix=${local.downloadedPrefixSize} completed=${local.isDownloadingCompleted}")
                 }
-                if (update.file.id == activeThumbnailId && local.path.isNotBlank() && localSize > 0 && local.isDownloadingCompleted) {
-                    _thumbnailPaths.value = _thumbnailPaths.value + (update.file.id to local.path)
-                    if (local.isDownloadingCompleted) finishThumbnail(update.file.id)
+                if (_thumbnailPaths.value.containsKey(update.file.id) && (!local.isDownloadingCompleted || localSize <= 0L)) {
+                    _thumbnailPaths.update { it - update.file.id }
+                }
+                if (update.file.id == activeThumbnailId) {
+                    if (local.path.isNotBlank() && localSize > 0 && local.isDownloadingCompleted) {
+                        publishThumbnail(update.file.id, local.path)
+                        finishThumbnail(update.file.id)
+                    } else if (!local.isDownloadingActive && !local.isDownloadingCompleted) finishThumbnail(update.file.id)
                 }
                 pendingRanges[update.file.id]?.let { pending -> completeRangeIfCovered(update.file, pending) }
             }
@@ -301,42 +310,58 @@ class TdSession(private val context: Context) {
         loadHistoryPage(chatId, title, reset = false, syncGeneration)
     }
     fun loadThumbnail(fileId: Int) {
-        if (fileId <= 0 || client == null || _thumbnailPaths.value.containsKey(fileId) || !thumbnailRequests.add(fileId)) return
+        if (fileId <= 0 || client == null || streamingActive) return
+        val existing = _thumbnailPaths.value[fileId]
+        if (existing != null && File(existing).isFile && File(existing).length() > 0L) return
+        if (existing != null) _thumbnailPaths.update { it - fileId }
+        if (!thumbnailRequests.add(fileId)) return
         client?.send(TdApi.GetFile(fileId), { result ->
             val file = result as? TdApi.File
             val path = file?.local?.path.orEmpty()
             if (path.isNotBlank() && File(path).length() > 0 && file?.local?.isDownloadingCompleted == true) {
                 publishThumbnail(fileId, path)
                 thumbnailRequests.remove(fileId)
-            } else {
-                synchronized(thumbnailQueue) {
-                    thumbnailQueue.addLast(fileId)
-                    startNextThumbnailLocked()
-                }
+            } else if (result is TdApi.Error) {
+                thumbnailRequests.remove(fileId)
+            } else synchronized(thumbnailQueue) {
+                thumbnailQueue.addLast(fileId)
+                startNextThumbnailLocked()
             }
         }, { thumbnailRequests.remove(fileId) })
     }
 
+    fun invalidateThumbnail(fileId: Int) {
+        _thumbnailPaths.update { it - fileId }
+        // A corrupt file must be fetched again, but never start an endless retry loop.
+        val attempts = invalidThumbnailCounts.merge(fileId, 1, Int::plus) ?: 1
+        if (attempts <= 2) client?.send(TdApi.DeleteFile(fileId), { loadThumbnail(fileId) }, null)
+    }
+
     private fun publishThumbnail(fileId: Int, path: String) {
-        _thumbnailPaths.value = _thumbnailPaths.value + (fileId to path)
+        if (File(path).isFile && File(path).length() > 0L) _thumbnailPaths.update { it + (fileId to path) }
     }
 
     private fun startNextThumbnailLocked() {
-        if (activeThumbnailId != null || streamingActive) {
-            return
-        }
+        if (activeThumbnailId != null || streamingActive) return
         val next = thumbnailQueue.removeFirstOrNull() ?: return
         activeThumbnailId = next
-        // A thumbnail is tiny and must be complete before decoding; this is not
-        // the video path and is intentionally separate from the 2 MiB stream windows.
-        client?.send(TdApi.DownloadFile(next, 1, 0, 0, false), { result ->
-            if (result is TdApi.File && result.local.path.isNotBlank() && File(result.local.path).length() > 0 && result.local.isDownloadingCompleted) {
-                publishThumbnail(next, result.local.path)
-                if (result.local.isDownloadingCompleted) finishThumbnail(next)
+        val generation = ++thumbnailGeneration
+        // The watchdog releases the queue even when TDLib never sends completion.
+        scope.launch {
+            delay(10000)
+            synchronized(thumbnailQueue) {
+                if (activeThumbnailId == next && thumbnailGeneration == generation) {
+                    client?.send(TdApi.CancelDownloadFile(next, false), null, null)
+                    finishThumbnail(next)
+                }
             }
-        }, { error ->
-            finishThumbnail(next)
-        })
+        }
+        client?.send(TdApi.DownloadFile(next, 1, 0, 0, false), { result ->
+            if (result is TdApi.File && result.local.isDownloadingCompleted) {
+                publishThumbnail(next, result.local.path)
+                finishThumbnail(next)
+            } else if (result is TdApi.Error) finishThumbnail(next)
+        }, { finishThumbnail(next) })
     }
 
     private fun finishThumbnail(fileId: Int) {
@@ -525,6 +550,7 @@ class TdSession(private val context: Context) {
             albumId = message.mediaAlbumId,
             sourceCaption = media.caption.takeIf { it.isNotBlank() },
             albumCaption = albumCaption,
+            sourceFileName = media.fileName,
         )
     }
 
@@ -568,12 +594,11 @@ class TdSession(private val context: Context) {
         // this keeps a single TDLib download owner and prevents duplicate native requests.
         synchronized(thumbnailQueue) {
             streamingActive = true
-            thumbnailQueue.clear()
-            thumbnailRequests.clear()
             activeThumbnailId?.let { activeId ->
+                thumbnailQueue.addFirst(activeId)
                 client?.send(TdApi.CancelDownloadFile(activeId, false), null, null)
-                thumbnailRequests.remove(activeId)
                 activeThumbnailId = null
+                thumbnailGeneration++
             }
             synchronized(thumbnailMonitor) { thumbnailMonitor.notifyAll() }
         }
