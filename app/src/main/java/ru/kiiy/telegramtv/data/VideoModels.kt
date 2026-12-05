@@ -18,8 +18,9 @@ enum class WatchState { NEW, IN_PROGRESS, COMPLETED }
 /** Pure title rules; this is deliberately testable independently of TDLib. */
 object VideoTitleFormatter {
     fun title(ownCaption: String?, repliedText: String?, linkTitle: String?, fileName: String?, channel: String, date: String): String {
+        val readableFileName = fileName?.substringBeforeLast('.')?.trim().orEmpty()
         return clean(ownCaption).ifBlank { clean(repliedText) }.ifBlank { clean(linkTitle) }
-            .ifBlank { fileName?.substringBeforeLast('.')?.trim().orEmpty() }
+            .ifBlank { readableFileName.takeUnless { it.matches(Regex("-?\\d{7,}")) }.orEmpty() }
             .ifBlank { "$channel · $date" }
     }
 

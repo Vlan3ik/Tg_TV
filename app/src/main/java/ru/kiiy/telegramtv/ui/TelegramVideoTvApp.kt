@@ -2,7 +2,10 @@ package ru.kiiy.telegramtv.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.view.View
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -14,34 +17,58 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -51,6 +78,9 @@ import java.io.File
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.common.BitMatrix
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collectLatest
 import ru.kiiy.telegramtv.data.VideoCard
 import ru.kiiy.telegramtv.td.LoginState
 import ru.kiiy.telegramtv.td.TdSession
@@ -59,8 +89,8 @@ import ru.kiiy.telegramtv.td.TdSession
 fun TelegramVideoTvApp(context: Context) {
     val session = remember { TdSession(context) }
     DisposableEffect(session) { session.start(); onDispose { session.close() } }
-    val playPath by session.playPath.collectAsState()
-    if (playPath != null) { PlayerScreen(playPath!!, session, session::closePlayer); return }
+    val playRequest by session.playRequest.collectAsState()
+    if (playRequest != null) { PlayerScreen(playRequest!!, session, session::closePlayer); return }
     when (val state = session.login.collectAsState().value) {
         is LoginState.Qr -> QrLogin(state.link)
         is LoginState.Password -> TwoFactorPassword(state.hint, state.error, session::submitTwoFactorPassword)
@@ -124,27 +154,41 @@ private fun qrBitmap(text: String): Bitmap {
     val selectedFolderId by session.selectedFolderId.collectAsState()
     val videos by session.videos.collectAsState()
     val diagnostic by session.diagnostic.collectAsState()
-    Column(Modifier.fillMaxSize().background(Color(0xff101010)).padding(top = 30.dp)) {
+    val loginState by session.login.collectAsState()
+    val thumbnailPaths by session.thumbnailPaths.collectAsState()
+    var showFolderChooser by remember { mutableStateOf(false) }
+    LaunchedEffect(videos, loginState) {
+        videos.mapNotNull { it.thumbnailFileId }.distinct().forEach(session::loadThumbnail)
+    }
+    LaunchedEffect(loginState, selectedFolderId) {
+        if (loginState == LoginState.Ready && selectedFolderId != null) session.refresh()
+    }
+    val selectedFolderTitle = folders.firstOrNull { it.id == selectedFolderId }?.title
+    Column(Modifier.fillMaxSize().background(Color(0xff101010)).padding(top = 30.dp).verticalScroll(rememberScrollState())) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 54.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Telegram Video TV", color = Color.White, style = MaterialTheme.typography.headlineMedium)
+            Column {
+                Text("Telegram ТВ", color = Color.White, style = MaterialTheme.typography.headlineMedium)
+                Text(selectedFolderTitle?.let { "Выбрано: $it" } ?: "Выбери папку Telegram", color = Color(0xffaeb5c9), style = MaterialTheme.typography.labelLarge)
+            }
             Spacer(Modifier.weight(1f))
-            Button(onClick = { /* search UI follows video index */ }) { Text("⌕ Поиск") }
+            Button(onClick = { showFolderChooser = !showFolderChooser }) { Text("Папка") }
             Spacer(Modifier.width(12.dp)); Button(onClick = session::refresh, enabled = selectedFolderId != null) { Text("↻ Обновить") }
         }
         Spacer(Modifier.height(30.dp))
-        if (selectedFolderId == null) FolderChooser(folders, session::selectFolder, diagnostic) else if (videos.isEmpty()) EmptyLibrary(diagnostic)
-        VideoRow("Новые видео", videos.take(15), session::play)
-        videos.groupBy { it.channel }.forEach { (channel, items) -> VideoRow(channel, items.take(15), session::play) }
-        VideoRow("Солянка", videos.shuffled().take(15), session::play); VideoRow("История просмотра", emptyList(), session::play)
+        if (showFolderChooser || selectedFolderId == null) FolderChooser(folders, selectedFolderId, { folder -> session.selectFolder(folder); showFolderChooser = false }, diagnostic)
+        else if (videos.isEmpty()) EmptyLibrary(diagnostic)
+        VideoRow("Новые видео", videos, thumbnailPaths, session::play, session::loadMoreAll)
+        videos.groupBy { it.channel }.forEach { (channel, items) -> VideoRow(channel, items, thumbnailPaths, session::play) { session.loadMoreChannel(channel) } }
+        videos.filter { it.progressMs > 0 && !it.completed }.takeIf { it.isNotEmpty() }?.let { VideoRow("Продолжить просмотр", it, thumbnailPaths, session::play, session::loadMoreAll) }
     }
 }
 
-@Composable private fun FolderChooser(folders: List<TdSession.Folder>, select: (TdSession.Folder) -> Unit, diagnostic: String) = Card(Modifier.padding(horizontal = 54.dp).fillMaxWidth()) {
+@Composable private fun FolderChooser(folders: List<TdSession.Folder>, selectedId: Int?, select: (TdSession.Folder) -> Unit, diagnostic: String) = Card(Modifier.padding(horizontal = 54.dp).fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Color(0xff151823))) {
     Column(Modifier.padding(24.dp)) {
-        Text("Загружаем видеопосты из выбранной папки…", style = MaterialTheme.typography.titleLarge)
+        Text(if (folders.isEmpty()) "Ищем папки Telegram…" else "Выбери папку для просмотра", color = Color.White, style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
-        if (folders.isEmpty()) Text(diagnostic) else LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(folders) { folder -> Button(onClick = { select(folder) }) { Text(folder.title) } }
+        if (folders.isEmpty()) Text(diagnostic, color = Color(0xffaeb5c9)) else LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(folders) { folder -> Button(onClick = { select(folder) }) { Text(if (folder.id == selectedId) "✓ ${folder.title}" else folder.title) } }
         }
     }
 }
@@ -157,31 +201,101 @@ private fun qrBitmap(text: String): Bitmap {
     }
 }
 
-@Composable private fun VideoRow(title: String, videos: List<VideoCard>, onPlay: (VideoCard) -> Unit) {
+@Composable private fun VideoRow(title: String, videos: List<VideoCard>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onReachEnd: () -> Unit) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(listState, videos.size) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .collectLatest { lastIndex ->
+                if (videos.isNotEmpty() && lastIndex >= videos.lastIndex - 2) onReachEnd()
+            }
+    }
     Column(Modifier.padding(top = 22.dp)) {
         Text(title, color = Color.White, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 54.dp))
-        LazyRow(contentPadding = PaddingValues(horizontal = 54.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            items(videos) { video -> VideoTile(video, onPlay) }
+        LazyRow(state = listState, contentPadding = PaddingValues(horizontal = 54.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            itemsIndexed(videos, key = { _, video -> "${video.chatId}:${video.messageId}" }) { _, video ->
+                VideoTile(video, onPlay, thumbnailPaths[video.thumbnailFileId])
+            }
         }
     }
 }
 
-@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit) = Card(Modifier.width(260.dp).height(160.dp).focusable().clickable { onPlay(video) }) {
-    Column(Modifier.padding(12.dp)) {
-        Text(video.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.weight(1f)); Text(video.channel, style = MaterialTheme.typography.labelSmall)
+@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null) {
+    var focused by remember { mutableStateOf(false) }
+    val bitmap by produceState<Bitmap?>(initialValue = null, thumbnailPath) {
+        value = thumbnailPath?.let { withContext(Dispatchers.IO) { BitmapFactory.decodeFile(it) } }
+    }
+    val scale by animateFloatAsState(if (focused) 1.06f else 1f, tween(180), label = "card-scale")
+    val accent = listOf(Color(0xff273b73), Color(0xff4b2d68), Color(0xff214f56), Color(0xff5b3e2d))[kotlin.math.abs(video.channel.hashCode()) % 4]
+    val progress = if (video.durationSec > 0) (video.progressMs.toFloat() / (video.durationSec * 1000f)).coerceIn(0f, 1f) else 0f
+    Card(
+        modifier = Modifier.width(320.dp).height(196.dp)
+            .zIndex(if (focused) 1f else 0f)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable { onPlay(video) },
+        colors = CardDefaults.cardColors(containerColor = accent),
+        border = if (focused) BorderStroke(3.dp, Color(0xffb7a7ff)) else null,
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            if (bitmap != null) Image(bitmap!!.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xee090b10)))))
+            Column(Modifier.fillMaxSize().padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White.copy(alpha = .18f)), Alignment.Center) { Text("▶", color = Color.White) }
+                    Spacer(Modifier.width(10.dp)); Text(formatDuration(video.durationSec), color = Color(0xffe6e9f4), style = MaterialTheme.typography.labelMedium)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp)); Text(video.channel, color = Color(0xffc2c7d8), style = MaterialTheme.typography.labelMedium)
+                if (progress > 0f) {
+                    Spacer(Modifier.height(9.dp))
+                    Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color.White.copy(alpha = .2f))) {
+                        Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(Color(0xffb7a7ff)))
+                    }
+                }
+            }
+        }
     }
 }
 
-@Composable private fun PlayerScreen(path: String, session: TdSession, close: () -> Unit) {
+private fun formatDuration(seconds: Int): String {
+    if (seconds <= 0) return "Видео"
+    val minutes = seconds / 60
+    val rest = seconds % 60
+    return if (minutes >= 60) "%d:%02d:%02d".format(minutes / 60, minutes % 60, rest) else "%d:%02d".format(minutes, rest)
+}
+
+@Composable private fun PlayerScreen(request: TdSession.PlayRequest, session: TdSession, close: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val player = remember(path) { ExoPlayer.Builder(context).build().apply {
-        val source = ProgressiveMediaSource.Factory(TdRangeDataSource.Factory(session, path.toInt())).createMediaSource(MediaItem.fromUri("td://$path"))
-        setMediaSource(source); prepare(); playWhenReady = true
+    var controlsVisible by remember { mutableStateOf(true) }
+    val player = remember(request.video.fileId) { ExoPlayer.Builder(context).build().apply {
+        val source = ProgressiveMediaSource.Factory(TdRangeDataSource.Factory(session, request.video.fileId)).createMediaSource(MediaItem.fromUri("td://${request.video.fileId}"))
+        setMediaSource(source); prepare(); playWhenReady = true; seekTo(request.positionMs)
     } }
-    DisposableEffect(player) { onDispose { player.release() } }
+    LaunchedEffect(player) {
+        while (true) {
+            kotlinx.coroutines.delay(5000)
+            session.saveProgress(request.video, player.currentPosition, player.duration)
+        }
+    }
+    DisposableEffect(player) { onDispose { session.saveProgress(request.video, player.currentPosition, player.duration); player.release() } }
+    BackHandler { session.saveProgress(request.video, player.currentPosition, player.duration); close() }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(factory = { PlayerView(it).apply { this.player = player; useController = true } }, modifier = Modifier.fillMaxSize())
-        Button(onClick = close, modifier = Modifier.align(Alignment.TopStart).padding(24.dp)) { Text("Назад") }
+        AndroidView(
+            factory = { viewContext ->
+                PlayerView(viewContext).apply {
+                    this.player = player
+                    useController = true
+                    controllerShowTimeoutMs = 4000
+                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility -> controlsVisible = visibility == View.VISIBLE })
+                    requestFocus()
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        AnimatedVisibility(visible = controlsVisible, enter = fadeIn(tween(160)), exit = fadeOut(tween(220)), modifier = Modifier.align(Alignment.TopCenter)) {
+            Text(request.video.title, color = Color.White, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 34.dp).padding(horizontal = 230.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }

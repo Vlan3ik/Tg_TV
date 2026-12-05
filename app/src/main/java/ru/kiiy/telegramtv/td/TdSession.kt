@@ -10,9 +10,11 @@ import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
 import ru.kiiy.telegramtv.BuildConfig
 import ru.kiiy.telegramtv.data.VideoCard
+import ru.kiiy.telegramtv.data.LibraryStore
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface LoginState {
     data object Starting : LoginState
@@ -37,11 +39,33 @@ class TdSession(private val context: Context) {
     val videos: StateFlow<List<VideoCard>> = _videos.asStateFlow()
     private val _diagnostic = MutableStateFlow("Подключение к Telegram…")
     val diagnostic: StateFlow<String> = _diagnostic.asStateFlow()
-    private val _playPath = MutableStateFlow<String?>(null)
-    val playPath: StateFlow<String?> = _playPath.asStateFlow()
+    data class PlayRequest(val video: VideoCard, val positionMs: Long)
+    private val _playRequest = MutableStateFlow<PlayRequest?>(null)
+    val playRequest: StateFlow<PlayRequest?> = _playRequest.asStateFlow()
     private var requestedFileId: Int? = null
     private val chats = linkedMapOf<Long, String>()
+    private data class HistoryCursor(
+        var oldestMessageId: Long = 0L,
+        var hasMore: Boolean = true,
+        var loading: Boolean = false,
+    )
+    private val historyCursors = mutableMapOf<Long, HistoryCursor>()
+    private var syncGeneration = 0
     private var client: Client? = null
+    private val library = LibraryStore(context)
+    private data class PendingRange(val offset: Long, val limit: Int, val latch: CountDownLatch, var result: DownloadedRange? = null)
+    private val pendingRanges = ConcurrentHashMap<Int, PendingRange>()
+    private val thumbnailRequests = ConcurrentHashMap.newKeySet<Int>()
+    private val thumbnailQueue = ArrayDeque<Int>()
+    private var activeThumbnailId: Int? = null
+    private var streamingActive = false
+    private val thumbnailMonitor = Object()
+    private val _thumbnailPaths = MutableStateFlow<Map<Int, String>>(emptyMap())
+    val thumbnailPaths: StateFlow<Map<Int, String>> = _thumbnailPaths.asStateFlow()
+
+    init {
+        _videos.value = library.loadVideos()
+    }
 
     fun start() {
         if (client != null) return
@@ -80,10 +104,28 @@ class TdSession(private val context: Context) {
             }
             is TdApi.UpdateNewChat -> onChat(update.chat)
             is TdApi.UpdateNewMessage -> onNewMessage(update.message)
-            is TdApi.UpdateFile -> if (update.file.id == requestedFileId && update.file.local.isDownloadingCompleted) _playPath.value = update.file.local.path
+            is TdApi.UpdateFile -> {
+                val local = update.file.local
+                val localSize = local.path.takeIf { it.isNotBlank() }?.let { File(it).length() } ?: 0L
+                if (update.file.id == requestedFileId) {
+                    Log.i("TgVideoTv", "stream: update file=${update.file.id} size=${update.file.size} path=${local.path} localSize=$localSize prefix=${local.downloadedPrefixSize} completed=${local.isDownloadingCompleted}")
+                }
+                if (update.file.id == activeThumbnailId && local.path.isNotBlank() && localSize > 0) {
+                    _thumbnailPaths.value = _thumbnailPaths.value + (update.file.id to local.path)
+                    if (local.isDownloadingCompleted) finishThumbnail(update.file.id)
+                }
+                pendingRanges[update.file.id]?.let { pending ->
+                    val ready = local.path.isNotBlank() && (local.isDownloadingCompleted || local.downloadedPrefixSize >= pending.offset + pending.limit || localSize >= pending.offset + pending.limit)
+                    if (ready) {
+                        pending.result = DownloadedRange(local.path, update.file.size.toLong())
+                        pending.latch.countDown()
+                        pendingRanges.remove(update.file.id, pending)
+                    }
+                }
+            }
             is TdApi.UpdateChatPosition -> {
                 val list = update.position.list as? TdApi.ChatListFolder
-                if (list?.chatFolderId == _selectedFolderId.value) loadChat(update.chatId)
+                if (list?.chatFolderId == _selectedFolderId.value) loadChat(update.chatId, syncGeneration, resetHistory = false)
             }
         }
     }
@@ -119,7 +161,7 @@ class TdSession(private val context: Context) {
                 _diagnostic.value = "Найдена папка: ${folder.title}"
                 Log.i("TgVideoTv", "folder-discovery: id=$id title=${folder.title.take(48)}")
                 _folders.value = (_folders.value.filterNot { it.id == id } + folder).sortedBy { it.id }
-                if (folder.title.trim().equals("тв", ignoreCase = true)) selectFolder(folder)
+                if (_selectedFolderId.value == null && folder.title.trim().equals("тв", ignoreCase = true)) selectFolder(folder)
             }
             if (result is TdApi.Error && result.code != 400) Log.w("TelegramVideoTv", "Folder $id: ${result.message}")
         }, null) }
@@ -136,22 +178,79 @@ class TdSession(private val context: Context) {
                 _diagnostic.value = "Выбрана папка: ${folder.title}"
                 Log.i("TgVideoTv", "configured-folder: resolved id=${folder.id} title=${folder.title.take(48)}")
                 _folders.value = (_folders.value.filterNot { it.id == folder.id } + folder).sortedBy { it.id }
-                if (folder.title.trim().equals("тв", ignoreCase = true)) selectFolder(folder)
+                if (_selectedFolderId.value == null && folder.title.trim().equals("тв", ignoreCase = true)) selectFolder(folder)
             }
             if (result is TdApi.Error) Log.w("TelegramVideoTv", "Configured folder link: ${result.code} ${result.message}")
         }, { error -> Log.w("TelegramVideoTv", "Configured folder transport", error) })
     }
     fun refresh() { _selectedFolderId.value?.let(::syncFolder) }
+
+    /** Loads the next page for every chat currently in the selected folder. */
+    fun loadMoreAll() {
+        chats.forEach { (chatId, title) -> loadHistoryPage(chatId, title, reset = false, syncGeneration) }
+    }
+
+    /** Loads the next page only for one visible channel shelf. */
+    fun loadMoreChannel(channel: String) {
+        chats.filterValues { it == channel }.forEach { (chatId, title) ->
+            loadHistoryPage(chatId, title, reset = false, syncGeneration)
+        }
+    }
+    fun loadThumbnail(fileId: Int) {
+        if (fileId <= 0 || client == null || _thumbnailPaths.value.containsKey(fileId) || !thumbnailRequests.add(fileId)) return
+        client?.send(TdApi.GetFile(fileId), { result ->
+            val file = result as? TdApi.File
+            val path = file?.local?.path.orEmpty()
+            if (path.isNotBlank() && File(path).length() > 0) {
+                publishThumbnail(fileId, path)
+                thumbnailRequests.remove(fileId)
+            } else {
+                synchronized(thumbnailQueue) {
+                    thumbnailQueue.addLast(fileId)
+                    startNextThumbnailLocked()
+                }
+            }
+        }, { thumbnailRequests.remove(fileId) })
+    }
+
+    private fun publishThumbnail(fileId: Int, path: String) {
+        _thumbnailPaths.value = _thumbnailPaths.value + (fileId to path)
+    }
+
+    private fun startNextThumbnailLocked() {
+        if (activeThumbnailId != null || streamingActive) return
+        val next = thumbnailQueue.removeFirstOrNull() ?: return
+        activeThumbnailId = next
+        client?.send(TdApi.DownloadFile(next, 1, 0, 512 * 1024, false), { result ->
+            if (result is TdApi.File && result.local.path.isNotBlank() && File(result.local.path).length() > 0) {
+                publishThumbnail(next, result.local.path)
+                if (result.local.isDownloadingCompleted) finishThumbnail(next)
+            }
+        }, { finishThumbnail(next) })
+    }
+
+    private fun finishThumbnail(fileId: Int) {
+        synchronized(thumbnailQueue) {
+            if (activeThumbnailId != fileId) return
+            thumbnailRequests.remove(fileId)
+            activeThumbnailId = null
+            synchronized(thumbnailMonitor) { thumbnailMonitor.notifyAll() }
+            startNextThumbnailLocked()
+        }
+    }
     private fun syncFolder(folderId: Int) {
         _diagnostic.value = "Синхронизация папки…"
         Log.i("TgVideoTv", "sync: start folder=$folderId")
-        chats.clear(); _videos.value = emptyList()
+        chats.clear()
+        historyCursors.clear()
+        syncGeneration += 1
+        val generation = syncGeneration
         client?.send(TdApi.GetChatFolder(folderId), { result ->
             if (result is TdApi.ChatFolder) {
                 val ids = (result.pinnedChatIds.asList() + result.includedChatIds.asList()).distinct()
                 Log.i("TgVideoTv", "sync: folder=$folderId explicitChats=${ids.size}")
                 _diagnostic.value = "В папке найдено чатов: ${ids.size}"
-                ids.forEach(::loadChat)
+                ids.forEach { loadChat(it, generation, resetHistory = true) }
                 // Dynamic folders (for example "all channels") populate via UpdateNewChat after LoadChats.
                 client?.send(TdApi.LoadChats(TdApi.ChatListFolder(folderId), 100), null)
             }
@@ -160,46 +259,121 @@ class TdSession(private val context: Context) {
     private fun onChat(chat: TdApi.Chat) {
         val folderId = _selectedFolderId.value ?: return
         val isInFolder = chat.positions.any { it.list is TdApi.ChatListFolder && (it.list as TdApi.ChatListFolder).chatFolderId == folderId }
-        if (isInFolder) loadChat(chat.id, chat)
+        if (isInFolder) loadChat(chat.id, syncGeneration, chat, resetHistory = false)
     }
-    private fun loadChat(chatId: Long, known: TdApi.Chat? = null) {
-        if (known != null) { chats[chatId] = known.title; loadHistory(chatId, known.title); return }
-        client?.send(TdApi.GetChat(chatId), { result -> if (result is TdApi.Chat) { chats[chatId] = result.title; loadHistory(chatId, result.title) } }, null)
-    }
-    private fun loadHistory(chatId: Long, title: String) {
-        client?.send(TdApi.GetChatHistory(chatId, 0, 0, 60, false), { result ->
-            if (result is TdApi.Messages) {
-                val mapped = result.messages.mapNotNull { message -> videoFrom(message, title) }
-                Log.i("TgVideoTv", "sync: chat=$chatId messages=${result.messages.size} videos=${mapped.size}")
-                _diagnostic.value = "Загружено видео: ${_videos.value.size + mapped.size}"
-                _videos.value = (_videos.value.filterNot { it.chatId == chatId } + mapped).sortedByDescending { it.publishedAt }
+    private fun loadChat(chatId: Long, generation: Int, known: TdApi.Chat? = null, resetHistory: Boolean) {
+        if (known != null) {
+            chats[chatId] = known.title
+            loadHistoryPage(chatId, known.title, resetHistory, generation)
+            return
+        }
+        client?.send(TdApi.GetChat(chatId), { result ->
+            if (result is TdApi.Chat) {
+                chats[chatId] = result.title
+                loadHistoryPage(chatId, result.title, resetHistory, generation)
             }
         }, null)
     }
-    private fun onNewMessage(message: TdApi.Message) { chats[message.chatId]?.let { title -> videoFrom(message, title)?.let { video -> _videos.value = (_videos.value.filterNot { it.chatId == video.chatId && it.messageId == video.messageId } + video).sortedByDescending { it.publishedAt } } } }
+
+    private fun loadHistoryPage(chatId: Long, title: String, reset: Boolean, generation: Int) {
+        val cursor = synchronized(historyCursors) {
+            val value = historyCursors.getOrPut(chatId) { HistoryCursor() }
+            if (reset) {
+                value.oldestMessageId = 0L
+                value.hasMore = true
+                value.loading = false
+            }
+            if (generation != syncGeneration || value.loading || !value.hasMore) return
+            value.loading = true
+            value
+        }
+        val fromMessageId = cursor.oldestMessageId
+        client?.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 50, false), { result ->
+            if (result is TdApi.Messages) {
+                val mapped = result.messages.mapNotNull { message -> videoFrom(message, title)?.also(library::upsert) }
+                Log.i("TgVideoTv", "sync: chat=$chatId messages=${result.messages.size} videos=${mapped.size}")
+                _diagnostic.value = "Загружено видео: ${_videos.value.size + mapped.size}"
+                _videos.value = (_videos.value + mapped)
+                    .associateBy { it.chatId to it.messageId }
+                    .values
+                    .sortedByDescending { it.publishedAt }
+                val oldest = result.messages.minOfOrNull { it.id } ?: 0L
+                synchronized(historyCursors) {
+                    cursor.oldestMessageId = oldest.takeIf { it > 0 } ?: cursor.oldestMessageId
+                    cursor.hasMore = result.messages.size >= 50 && oldest > 0
+                    cursor.loading = false
+                }
+            }
+        }, { synchronized(historyCursors) { cursor.loading = false } })
+    }
+    private fun onNewMessage(message: TdApi.Message) { chats[message.chatId]?.let { title -> videoFrom(message, title)?.let { video -> library.upsert(video); _videos.value = (_videos.value.filterNot { it.chatId == video.chatId && it.messageId == video.messageId } + video).sortedByDescending { it.publishedAt } } } }
     private fun videoFrom(message: TdApi.Message, channel: String): VideoCard? {
         val content = message.content as? TdApi.MessageVideo ?: return null
         val video = content.video
-        return VideoCard(message.chatId, message.id, channel, ru.kiiy.telegramtv.data.VideoTitleFormatter.title(content.caption.text, null, null, video.fileName, channel, message.date.toString()), message.date.toLong() * 1000, video.duration, video.video.id, thumbnailFileId = video.thumbnail?.file?.id)
+        val saved = library.progress(message.chatId, message.id)
+        Log.i("TgVideoTv", "video: chat=${message.chatId} message=${message.id} videoFile=${video.video.id} thumbnailFile=${video.thumbnail?.file?.id}")
+        return VideoCard(message.chatId, message.id, channel, ru.kiiy.telegramtv.data.VideoTitleFormatter.title(content.caption.text, null, null, video.fileName, channel, message.date.toString()), message.date.toLong() * 1000, video.duration, video.video.id, saved?.positionMs ?: 0L, saved?.completed ?: false, video.thumbnail?.file?.id)
     }
     fun play(video: VideoCard) {
-        requestedFileId = video.fileId; _diagnostic.value = "Скачиваем видео для воспроизведения…"
-        client?.send(TdApi.DownloadFile(video.fileId, 32, 0, 1_048_576, false), { result ->
-            if (result is TdApi.File) _playPath.value = video.fileId.toString()
-            if (result is TdApi.Error) _diagnostic.value = "Не удалось скачать видео: ${result.message}"
-        }, { error -> _diagnostic.value = "Ошибка загрузки: ${error.message}" })
+        // Do not pre-download media here. The Media3 DataSource owns the current range;
+        // this keeps a single TDLib download owner and prevents duplicate native requests.
+        synchronized(thumbnailQueue) {
+            streamingActive = true
+            thumbnailQueue.clear()
+            activeThumbnailId?.let { activeId ->
+                client?.send(TdApi.CancelDownloadFile(activeId, false), null, null)
+                thumbnailRequests.remove(activeId)
+                activeThumbnailId = null
+            }
+            synchronized(thumbnailMonitor) { thumbnailMonitor.notifyAll() }
+        }
+        requestedFileId = video.fileId
+        _diagnostic.value = "Подготавливаем поток…"
+        _playRequest.value = PlayRequest(video, library.progress(video.chatId, video.messageId)?.positionMs ?: video.progressMs)
     }
     /** Blocks only the Media3 loader thread until TDLib has written this byte window. */
-    fun downloadRange(fileId: Int, offset: Long, limit: Int): String? {
-        val latch = CountDownLatch(1); var path: String? = null
-        client?.send(TdApi.DownloadFile(fileId, 32, offset, limit.toLong(), true), { result ->
-            if (result is TdApi.File) path = result.local.path
-            latch.countDown()
-        }, { latch.countDown() })
-        latch.await(30, TimeUnit.SECONDS)
-        return path
+    data class DownloadedRange(val path: String, val size: Long)
+    @Synchronized fun downloadRange(fileId: Int, offset: Long, limit: Int): DownloadedRange? {
+        synchronized(thumbnailMonitor) {
+            val deadline = System.currentTimeMillis() + 10_000L
+            while (activeThumbnailId != null && System.currentTimeMillis() < deadline) {
+                thumbnailMonitor.wait(250L)
+            }
+        }
+        val pending = PendingRange(offset, limit, CountDownLatch(1))
+        pendingRanges[fileId] = pending
+        Log.i("TgVideoTv", "stream: request file=$fileId offset=$offset limit=$limit")
+        client?.send(TdApi.GetFile(fileId), { result ->
+            if (result is TdApi.File) {
+                Log.i("TgVideoTv", "stream: get file=${result.id} size=${result.size} path=${result.local.path} localSize=${result.local.path.takeIf { it.isNotBlank() }?.let { File(it).length() } ?: 0L} prefix=${result.local.downloadedPrefixSize}")
+            }
+        }, null)
+        client?.send(TdApi.DownloadFile(fileId, 32, offset, limit.toLong(), false), { result ->
+            if (result is TdApi.File) {
+                val local = result.local
+                val localSize = local.path.takeIf { it.isNotBlank() }?.let { File(it).length() } ?: 0L
+                Log.i("TgVideoTv", "stream: file=${result.id} size=${result.size} path=${local.path} localSize=$localSize prefix=${local.downloadedPrefixSize}")
+                if (local.path.isNotBlank() && (local.isDownloadingCompleted || local.downloadedPrefixSize >= offset + limit || localSize >= offset + limit)) {
+                    pending.result = DownloadedRange(local.path, result.size.toLong())
+                    pending.latch.countDown()
+                    pendingRanges.remove(fileId, pending)
+                }
+            }
+        }, { pendingRanges.remove(fileId, pending); pending.latch.countDown() })
+        pending.latch.await(30, TimeUnit.SECONDS)
+        pendingRanges.remove(fileId, pending)
+        return pending.result
     }
-    fun closePlayer() { requestedFileId = null; _playPath.value = null }
+    fun saveProgress(video: VideoCard, positionMs: Long, durationMs: Long) {
+        val completed = durationMs > 0 && positionMs >= (durationMs * 95 / 100)
+        library.saveProgress(video, positionMs, completed)
+        _videos.value = _videos.value.map { if (it.chatId == video.chatId && it.messageId == video.messageId) it.copy(progressMs = positionMs, completed = completed) else it }
+    }
+    fun closePlayer() {
+        requestedFileId = null
+        streamingActive = false
+        _playRequest.value = null
+    }
     fun submitTwoFactorPassword(password: String) {
         if (password.isBlank()) return
         val passwordState = _login.value as? LoginState.Password ?: return
@@ -213,5 +387,5 @@ class TdSession(private val context: Context) {
             }
         }, { error -> _login.value = LoginState.Password(passwordState.hint, "Не удалось проверить пароль: ${error.message}") })
     }
-    fun close() { client?.send(TdApi.Close(), null); client = null }
+    fun close() { client?.send(TdApi.Close(), null); client = null; library.close() }
 }
