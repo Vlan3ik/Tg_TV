@@ -72,11 +72,17 @@ class TdSession(private val context: Context) {
     val lastPlayedKey: StateFlow<String?> = _lastPlayedKey.asStateFlow()
     private val _openedCollectionKey = MutableStateFlow<String?>(null)
     val openedCollectionKey: StateFlow<String?> = _openedCollectionKey.asStateFlow()
+    private val _homeSection = MutableStateFlow(preferences.getString("home_section", "home") ?: "home")
+    val homeSection: StateFlow<String> = _homeSection.asStateFlow()
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
     private val _pinnedChatIds = MutableStateFlow(preferences.getStringSet("pinned_chat_ids", emptySet()).orEmpty().mapNotNull { it.toLongOrNull() }.toSet())
     val pinnedChatIds: StateFlow<Set<Long>> = _pinnedChatIds.asStateFlow()
+    private val _accountId = MutableStateFlow(preferences.getLong("account_id", 0L))
+    private val _favoriteKeys = MutableStateFlow<Set<String>>(emptySet())
+    val favoriteKeys: StateFlow<Set<String>> = _favoriteKeys.asStateFlow()
     private val shelfScrollPositions = ConcurrentHashMap<String, Int>()
+    private val shelfFocusKeys = ConcurrentHashMap<String, String>()
     private val _autoAdvance = MutableStateFlow(preferences.getBoolean("auto_advance", false))
     val autoAdvance: StateFlow<Boolean> = _autoAdvance.asStateFlow()
     private var requestedFileId: Int? = null
@@ -232,6 +238,12 @@ class TdSession(private val context: Context) {
             _diagnostic.value = "Сессия Telegram готова. Получаем папки…"
             Log.i("TgVideoTv", "auth=ready; selectedFolder=${_selectedFolderId.value}")
             _login.value = LoginState.Ready
+            client?.send(TdApi.GetMe(), { result ->
+                val user = result as? TdApi.User ?: return@send
+                _accountId.value = user.id
+                preferences.edit().putLong("account_id", user.id).apply()
+                scope.launch(Dispatchers.IO) { _favoriteKeys.value = library.loadFavoriteKeys(user.id) }
+            }, { error -> Log.w("TgVideoTv", "get account failed", error) })
             scope.launch(Dispatchers.IO) { enforceMediaCacheBudget() }
             // Folder membership arrives through UpdateChatFolders. A persisted folder
             // can still be synchronized immediately while TDLib warms its chat list.
@@ -586,9 +598,15 @@ class TdSession(private val context: Context) {
     }
     fun openCollection(key: String) { _openedCollectionKey.value = key }
     fun closeCollection() { _openedCollectionKey.value = null }
+    fun setHomeSection(section: String) {
+        _homeSection.value = section
+        preferences.edit().putString("home_section", section).apply()
+    }
     fun setSearchQuery(query: String) { _searchQuery.value = query }
     fun shelfScrollIndex(key: String): Int = shelfScrollPositions[key] ?: 0
     fun saveShelfScrollIndex(key: String, index: Int) { shelfScrollPositions[key] = index.coerceAtLeast(0) }
+    fun shelfFocusKey(key: String): String? = shelfFocusKeys[key]
+    fun saveShelfFocusKey(shelfKey: String, collectionKey: String) { shelfFocusKeys[shelfKey] = collectionKey }
     fun clearMediaCache() {
         val knownIds = synchronized(videoLock) { _videos.value.flatMap { listOfNotNull(it.fileId, it.thumbnailFileId) }.distinct() }
         knownIds.forEach { id -> client?.send(TdApi.DeleteFile(id), null, null) }
@@ -600,12 +618,22 @@ class TdSession(private val context: Context) {
         _pinnedChatIds.value = next
         preferences.edit().putStringSet("pinned_chat_ids", next.map(Long::toString).toSet()).apply()
     }
+    fun isFavorite(video: VideoCard): Boolean = _favoriteKeys.value.contains(videoKey(video))
+    fun toggleFavorite(video: VideoCard) {
+        val accountId = _accountId.value
+        if (accountId == 0L) return
+        val key = videoKey(video)
+        val next = _favoriteKeys.value.toMutableSet().apply { if (!add(key)) remove(key) }.toSet()
+        _favoriteKeys.value = next
+        library.setFavorite(accountId, video.chatId, video.messageId, next.contains(key))
+    }
     fun logout() {
         _login.value = LoginState.Waiting
         client?.send(TdApi.LogOut(), { result ->
             if (result is TdApi.Error) _login.value = LoginState.Error(result.message)
         }, { error -> _login.value = LoginState.Error(error.message ?: "Не удалось выйти") })
     }
+    private fun videoKey(video: VideoCard): String = "${video.chatId}:${video.messageId}"
     /** Blocks only the Media3 loader thread until TDLib has written this byte window. */
     data class DownloadedRange(val path: String, val size: Long)
     @Synchronized fun downloadRange(fileId: Int, offset: Long, limit: Int): DownloadedRange? {

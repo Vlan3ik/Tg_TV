@@ -61,6 +61,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
@@ -93,11 +99,16 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.common.BitMatrix
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.MutableStateFlow
 import ru.kiiy.telegramtv.data.VideoCard
 import ru.kiiy.telegramtv.data.VideoCollection
 import ru.kiiy.telegramtv.data.groupVideoCollections
+import ru.kiiy.telegramtv.data.groupSeriesPlaylists
+import ru.kiiy.telegramtv.data.VideoTitleFormatter
 import ru.kiiy.telegramtv.td.LoginState
 import ru.kiiy.telegramtv.td.TdSession
 import ru.kiiy.telegramtv.TelegramVideoViewModel
@@ -149,6 +160,8 @@ fun TelegramVideoTvApp() {
     }
 }
 
+private enum class HomeSection { HOME, PLAYLISTS, FAVORITES }
+
 @Composable private fun QrLogin(link: String) = Box(Modifier.fillMaxSize().background(Color(0xff101010)), Alignment.Center) {
     var bitmap by remember(link) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(link) { bitmap = withContext(Dispatchers.Default) { qrBitmap(link) } }
@@ -180,6 +193,17 @@ private fun qrBitmap(text: String): Bitmap {
     val openedCollectionKey by session.openedCollectionKey.collectAsStateWithLifecycle()
     val searchQuery by session.searchQuery.collectAsStateWithLifecycle()
     val pinnedChatIds by session.pinnedChatIds.collectAsStateWithLifecycle()
+    val favoriteKeys by session.favoriteKeys.collectAsStateWithLifecycle()
+    val selectedSectionKey by session.homeSection.collectAsStateWithLifecycle()
+    val selectedSection = when (selectedSectionKey) {
+        "playlists" -> HomeSection.PLAYLISTS
+        "favorites" -> HomeSection.FAVORITES
+        else -> HomeSection.HOME
+    }
+    var drawerOpen by remember { mutableStateOf(false) }
+    val shelfNavigation = remember { ShelfNavigation() }
+    val homeListState = rememberLazyListState()
+    val drawerHomeFocus = remember { FocusRequester() }
     var showFolderChooser by remember { mutableStateOf(false) }
     var chooserWasOpen by remember { mutableStateOf(false) }
     LaunchedEffect(videos, loginState) {
@@ -195,8 +219,24 @@ private fun qrBitmap(text: String): Bitmap {
         sequenceOf(collection.title, collection.channel).plus(collection.items.asSequence().flatMap { item -> sequenceOf(item.title, item.sourceCaption.orEmpty(), item.albumCaption.orEmpty()) })
             .any { it.lowercase().contains(normalizedQuery) }
     }
+    val favoriteCollections = videos.filter { favoriteKeys.contains(videoKey(it)) }.map { video ->
+        VideoCollection("favorite:${videoKey(video)}", video.title, video.channel, listOf(video), null)
+    }
+    val playlistCollections = groupSeriesPlaylists(allCollections).map { it.asCollection() }
+    val channelGroups = videos.groupBy { it.chatId }.toList().sortedWith(compareByDescending<Pair<Long, List<VideoCard>>> { pinnedChatIds.contains(it.first) }.thenBy { it.second.first().channel })
+    val logicalShelfKeys = if (normalizedQuery.isNotBlank()) listOf("search") else buildList {
+        if (continueCollections.isNotEmpty()) add("continue")
+        add("new")
+        if (historyCollections.isNotEmpty()) add("history")
+        add("all")
+        addAll(channelGroups.map { "channel:${it.first}" })
+    }
+    LaunchedEffect(logicalShelfKeys, selectedFolderId, normalizedQuery, showFolderChooser) {
+        shelfNavigation.configure(homeListState, if (showFolderChooser || selectedFolderId == null) emptyList() else logicalShelfKeys.mapIndexed { index, key -> ShelfNavigation.Target(key, index + 1) })
+    }
     val folderButtonFocus = remember { FocusRequester() }
-    BackHandler(enabled = showFolderChooser) { showFolderChooser = false }
+    BackHandler(enabled = drawerOpen) { drawerOpen = false }
+    BackHandler(enabled = showFolderChooser && !drawerOpen) { showFolderChooser = false }
     LaunchedEffect(showFolderChooser) {
         if (chooserWasOpen && !showFolderChooser) {
             kotlinx.coroutines.yield()
@@ -204,13 +244,16 @@ private fun qrBitmap(text: String): Bitmap {
         }
         chooserWasOpen = showFolderChooser
     }
-    val openedCollection = openedCollectionKey?.let { key -> allCollections.firstOrNull { it.key == key } }
+    LaunchedEffect(drawerOpen) { if (drawerOpen) runCatching { drawerHomeFocus.requestFocus() } }
+    val openedCollection = openedCollectionKey?.let { key -> allCollections.firstOrNull { it.key == key } ?: playlistCollections.firstOrNull { it.key == key } ?: favoriteCollections.firstOrNull { it.key == key } }
     if (openedCollection != null) {
         CollectionScreen(openedCollection, session, session::closeCollection)
         return
     }
+    Box(Modifier.fillMaxSize().background(Color(0xff101010))) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize().background(Color(0xff101010)),
+        modifier = Modifier.fillMaxSize().focusProperties { canFocus = !drawerOpen },
+        state = homeListState,
         contentPadding = PaddingValues(top = 30.dp, bottom = 40.dp),
     ) {
         item(key = "header") {
@@ -220,29 +263,50 @@ private fun qrBitmap(text: String): Bitmap {
                     Text(selectedFolderTitle?.let { "Выбрано: $it" } ?: "Выбери папку Telegram", color = Color(0xffaeb5c9), style = MaterialTheme.typography.labelLarge)
                 }
                 Spacer(Modifier.weight(1f))
+                Button(onClick = { drawerOpen = true }) { Text("☰") }
+                Spacer(Modifier.width(10.dp))
                 OutlinedTextField(value = searchQuery, onValueChange = session::setSearchQuery, singleLine = true, placeholder = { Text("Поиск") }, modifier = Modifier.width(330.dp))
                 Spacer(Modifier.width(14.dp))
                 Button(modifier = Modifier.focusRequester(folderButtonFocus), onClick = { showFolderChooser = !showFolderChooser }) { Text("Папка") }
                 Spacer(Modifier.width(12.dp)); Button(onClick = session::refresh, enabled = selectedFolderId != null) { Text("↻ Обновить") }
             }
         }
-        if (showFolderChooser || selectedFolderId == null) {
+        if (selectedSection == HomeSection.FAVORITES) {
+            item(key = "favorites-title") { Text("Избранное", color = Color.White, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(horizontal = 54.dp, vertical = 24.dp)) }
+            item(key = "favorites-row") { VideoRow("Избранные видео", favoriteCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, {}, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "favorites", onOpenDrawer = { drawerOpen = true }) }
+        } else if (selectedSection == HomeSection.PLAYLISTS) {
+            item(key = "playlists-title") { Text("Плейлисты", color = Color.White, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(horizontal = 54.dp, vertical = 24.dp)) }
+            item(key = "playlists-row") { VideoRow("Объединённые серии", playlistCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, {}, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "playlists", onOpenDrawer = { drawerOpen = true }) }
+        } else if (showFolderChooser || selectedFolderId == null) {
             item(key = "folder-chooser") { FolderChooser(folders, selectedFolderId, { folder -> session.selectFolder(folder); showFolderChooser = false }, diagnostic, session::clearMediaCache, session::logout) }
         } else if ((catalogState is ru.kiiy.telegramtv.td.CatalogState.Error || catalogState is ru.kiiy.telegramtv.td.CatalogState.Empty) && videos.isEmpty()) {
             item(key = "empty") { EmptyLibrary(diagnostic, session::refresh) }
         }
         if (normalizedQuery.isNotBlank()) {
-            item(key = "search") { VideoRow("Результаты поиска (${searchCollections.size})", searchCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session) }
+            item(key = "search") { VideoRow("Результаты поиска (${searchCollections.size})", searchCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "search", onOpenDrawer = { drawerOpen = true }) }
         } else {
-            if (continueCollections.isNotEmpty()) item(key = "continue") { VideoRow("Продолжить просмотр", continueCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session) }
-            item(key = "new") { VideoRow("Новые и непросмотренные", newCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session) }
-            if (historyCollections.isNotEmpty()) item(key = "history") { VideoRow("История", historyCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session) }
-            item(key = "all") { VideoRow("Все видео", allCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session) }
-            videos.groupBy { it.chatId }.toList().sortedWith(compareByDescending<Pair<Long, List<VideoCard>>> { pinnedChatIds.contains(it.first) }.thenBy { it.second.first().channel }).forEach { (chatId, items) ->
+            if (continueCollections.isNotEmpty()) item(key = "continue") { VideoRow("Продолжить просмотр", continueCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "continue", onOpenDrawer = { drawerOpen = true }) }
+            item(key = "new") { VideoRow("Новые и непросмотренные", newCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "new", onOpenDrawer = { drawerOpen = true }) }
+            if (historyCollections.isNotEmpty()) item(key = "history") { VideoRow("История", historyCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "history", onOpenDrawer = { drawerOpen = true }) }
+            item(key = "all") { VideoRow("Все видео", allCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey, scrollStore = session, navigation = shelfNavigation, shelfKey = "all", onOpenDrawer = { drawerOpen = true }) }
+            channelGroups.forEach { (chatId, items) ->
                 val channel = items.first().channel
-                item(key = "channel:$chatId") { VideoRow(channel, groupVideoCollections(items), thumbnailPaths, session::play, { session.openCollection(it.key) }, { session.loadMoreChannel(chatId) }, lastPlayedKey, onPinChannel = { session.togglePinnedChannel(chatId) }, channelPinned = pinnedChatIds.contains(chatId), shelfKey = "channel:$chatId", scrollStore = session) }
+                item(key = "channel:$chatId") { VideoRow(channel, groupVideoCollections(items), thumbnailPaths, session::play, { session.openCollection(it.key) }, { session.loadMoreChannel(chatId) }, lastPlayedKey, onPinChannel = { session.togglePinnedChannel(chatId) }, channelPinned = pinnedChatIds.contains(chatId), shelfKey = "channel:$chatId", scrollStore = session, navigation = shelfNavigation, onOpenDrawer = { drawerOpen = true }) }
             }
         }
+    }
+    if (drawerOpen) {
+        Card(Modifier.fillMaxHeight().width(360.dp).padding(18.dp).onPreviewKeyEvent { event ->
+            if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionRight) { drawerOpen = false; true } else false
+        }, colors = CardDefaults.cardColors(containerColor = Color(0xff171b27))) {
+            Column(Modifier.fillMaxHeight().padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Навигация", color = Color.White, style = MaterialTheme.typography.headlineSmall)
+                Button(modifier = Modifier.focusRequester(drawerHomeFocus), onClick = { session.setHomeSection("home"); drawerOpen = false }) { Text(if (selectedSection == HomeSection.HOME) "✓ Главная" else "Главная") }
+                Button(onClick = { session.setHomeSection("playlists"); drawerOpen = false }) { Text(if (selectedSection == HomeSection.PLAYLISTS) "✓ Плейлисты" else "Плейлисты") }
+                Button(onClick = { session.setHomeSection("favorites"); drawerOpen = false }) { Text(if (selectedSection == HomeSection.FAVORITES) "✓ Избранное" else "Избранное") }
+            }
+        }
+    }
     }
 }
 
@@ -278,8 +342,59 @@ private fun qrBitmap(text: String): Bitmap {
     }
 }
 
-@Composable private fun VideoRow(title: String, collections: List<VideoCollection>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onOpenCollection: (VideoCollection) -> Unit, onReachEnd: () -> Unit, lastPlayedKey: String? = null, onPinChannel: (() -> Unit)? = null, channelPinned: Boolean = false, shelfKey: String = title, scrollStore: TdSession? = null) {
+private class ShelfNavigation {
+    data class Row(val state: androidx.compose.foundation.lazy.LazyListState, val requesters: MutableMap<String, FocusRequester>, val collectionKeys: List<String>)
+    data class Target(val key: String, val outerIndex: Int)
+    data class Pending(val id: Long, val shelfKey: String, val collectionKey: String?)
+    private val rows = mutableMapOf<String, Row>()
+    private var targets: List<Target> = emptyList()
+    private var outerState: androidx.compose.foundation.lazy.LazyListState? = null
+    private var nextId = 0L
+    val pending = MutableStateFlow<Pending?>(null)
+
+    fun configure(outerState: androidx.compose.foundation.lazy.LazyListState, targets: List<Target>) {
+        this.outerState = outerState
+        this.targets = targets
+    }
+    fun register(key: String, row: Row) { rows[key] = row }
+    fun unregister(key: String) { rows.remove(key) }
+    fun hasAdjacent(sourceKey: String, down: Boolean): Boolean {
+        val source = targets.indexOfFirst { it.key == sourceKey }
+        val target = source + if (down) 1 else -1
+        return source >= 0 && target in targets.indices
+    }
+    suspend fun move(sourceKey: String, down: Boolean, savedKeyFor: (String) -> String?): Boolean {
+        val source = targets.indexOfFirst { it.key == sourceKey }
+        val targetIndex = source + if (down) 1 else -1
+        if (source < 0 || targetIndex !in targets.indices) return false
+        val target = targets[targetIndex]
+        outerState?.scrollToItem(target.outerIndex)
+        pending.value = Pending(++nextId, target.key, if (down) null else savedKeyFor(target.key))
+        return true
+    }
+    fun consume(pending: Pending) { if (this.pending.value?.id == pending.id) this.pending.value = null }
+}
+
+@Composable private fun VideoRow(title: String, collections: List<VideoCollection>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onOpenCollection: (VideoCollection) -> Unit, onReachEnd: () -> Unit, lastPlayedKey: String? = null, onPinChannel: (() -> Unit)? = null, channelPinned: Boolean = false, shelfKey: String = title, scrollStore: TdSession? = null, navigation: ShelfNavigation? = null, onOpenDrawer: () -> Unit = {}) {
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = scrollStore?.shelfScrollIndex(shelfKey) ?: 0)
+    val itemFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
+    val pendingNavigation = navigation?.pending?.collectAsState()?.value
+    LaunchedEffect(shelfKey, collections, listState) {
+        if (collections.isNotEmpty()) navigation?.register(shelfKey, ShelfNavigation.Row(listState, itemFocusRequesters, collections.map { it.key }))
+        else navigation?.unregister(shelfKey)
+    }
+    DisposableEffect(shelfKey) { onDispose { navigation?.unregister(shelfKey) } }
+    LaunchedEffect(pendingNavigation?.id, shelfKey, collections) {
+        val pending = pendingNavigation ?: return@LaunchedEffect
+        if (pending.shelfKey != shelfKey || collections.isEmpty()) return@LaunchedEffect
+        val targetIndex = pending.collectionKey?.let { key -> collections.indexOfFirst { it.key == key } }?.takeIf { it >= 0 } ?: 0
+        listState.scrollToItem(targetIndex)
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.any { it.key == collections[targetIndex].key } }.first { it }
+        androidx.compose.runtime.withFrameNanos { }
+        itemFocusRequesters[collections[targetIndex].key]?.requestFocus()
+        navigation?.consume(pending)
+    }
     LaunchedEffect(listState, shelfKey) {
         snapshotFlow { listState.firstVisibleItemIndex }.collectLatest { scrollStore?.saveShelfScrollIndex(shelfKey, it) }
     }
@@ -288,10 +403,6 @@ private fun qrBitmap(text: String): Bitmap {
             .collectLatest { lastIndex ->
                 if (collections.isNotEmpty() && lastIndex >= collections.lastIndex - 2) onReachEnd()
             }
-    }
-    LaunchedEffect(lastPlayedKey, shelfKey, collections.size) {
-        val target = collections.indexOfFirst { collection -> collection.items.any { videoKey(it) == lastPlayedKey } }
-        if (target >= 0 && target != listState.firstVisibleItemIndex) listState.scrollToItem(target)
     }
     Column(Modifier.padding(top = 22.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 54.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -302,7 +413,9 @@ private fun qrBitmap(text: String): Bitmap {
             }
         }
         LazyRow(state = listState, contentPadding = PaddingValues(horizontal = 54.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            itemsIndexed(collections, key = { _, collection -> collection.key }) { _, collection ->
+            itemsIndexed(collections, key = { _, collection -> collection.key }) { index, collection ->
+                val collectionFocusRequester = itemFocusRequesters.getOrPut(collection.key) { FocusRequester() }
+                DisposableEffect(collection.key) { onDispose { itemFocusRequesters.remove(collection.key) } }
                 VideoTile(
                     video = collection.cover,
                     onPlay = { if (collection.isAlbum) onOpenCollection(collection) else onPlay(collection.cover) },
@@ -311,15 +424,22 @@ private fun qrBitmap(text: String): Bitmap {
                     collectionSize = collection.items.size,
                     displayTitle = collection.title,
                     displaySubtitle = collection.episodeSummary,
+                    focusRequester = collectionFocusRequester,
+                    onFocused = { scrollStore?.saveShelfFocusKey(shelfKey, collection.key) },
+                    onDirection = { down ->
+                        val canMove = navigation?.hasAdjacent(shelfKey, down) == true
+                        if (canMove) coroutineScope.launch { navigation?.move(shelfKey, down) { targetKey -> scrollStore?.shelfFocusKey(targetKey) } }
+                        canMove
+                    },
+                    onOpenDrawer = if (collection == collections.firstOrNull()) onOpenDrawer else ({}),
                 )
             }
         }
     }
 }
 
-@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null, requestInitialFocus: Boolean = false, collectionSize: Int = 1, displayTitle: String = video.title, displaySubtitle: String? = null) {
+@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null, requestInitialFocus: Boolean = false, collectionSize: Int = 1, displayTitle: String = video.title, displaySubtitle: String? = null, focusRequester: FocusRequester = remember { FocusRequester() }, onFocused: () -> Unit = {}, onDirection: (Boolean) -> Boolean = { false }, onOpenDrawer: () -> Unit = {}) {
     var focused by remember { mutableStateOf(false) }
-    val focusRequester = remember { FocusRequester() }
     LaunchedEffect(requestInitialFocus) { if (requestInitialFocus) focusRequester.requestFocus() }
     var bitmap by remember(thumbnailPath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(thumbnailPath) { bitmap = thumbnailPath?.let { ThumbnailCache.getOrLoad(it) } }
@@ -330,9 +450,14 @@ private fun qrBitmap(text: String): Bitmap {
         modifier = Modifier.width(320.dp).height(196.dp)
             .zIndex(if (focused) 1f else 0f)
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocused() }
             .focusRequester(focusRequester)
             .focusable()
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && (event.key == Key.DirectionDown || event.key == Key.DirectionUp)) onDirection(event.key == Key.DirectionDown)
+                else if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionLeft) { onOpenDrawer(); true }
+                else false
+            }
             .clickable { onPlay(video) },
         colors = CardDefaults.cardColors(containerColor = accent),
         border = if (focused) BorderStroke(3.dp, Color(0xffb7a7ff)) else null,
@@ -393,7 +518,7 @@ private fun qrBitmap(text: String): Bitmap {
                 Button(onClick = session::toggleAutoAdvance) { Text(if (autoAdvance) "Автовоспроизведение: вкл" else "Автовоспроизведение: выкл") }
             }
         }
-        items(collection.items, key = { videoKey(it) }) { video ->
+        itemsIndexed(collection.items, key = { _, video -> videoKey(video) }) { itemIndex, video ->
             val itemFocusRequester = remember { FocusRequester() }
             LaunchedEffect(lastPlayedKey, videoKey(video)) {
                 if (lastPlayedKey == videoKey(video)) itemFocusRequester.requestFocus()
@@ -408,13 +533,22 @@ private fun qrBitmap(text: String): Bitmap {
                 colors = CardDefaults.cardColors(containerColor = Color(0xff171b27)),
                 border = if (focused) BorderStroke(3.dp, Color(0xffb7a7ff)) else null,
             ) {
-                Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${collection.items.indexOf(video) + 1}", color = Color(0xffb7a7ff), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.width(46.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(if (collection.isAlbum) "Видео ${collection.items.indexOf(video) + 1}" else video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(4.dp)); Text(formatDuration(video.durationSec), color = Color(0xffc2c7d8))
+                Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    val postKey = sourcePostKey(video)
+                    val previousPostKey = collection.items.getOrNull(itemIndex - 1)?.let(::sourcePostKey)
+                    if (collection.forceCollection && (itemIndex == 0 || previousPostKey != postKey)) {
+                        val post = collection.sourcePosts.firstOrNull { it.items.any { item -> sourcePostKey(item) == postKey } }
+                        Text("Публикация · ${post?.title ?: VideoTitleFormatter.clean(video.sourceCaption).ifBlank { video.title }}${post?.episodeSummary?.let { " · $it" }.orEmpty()}", color = Color(0xffded8ff), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(8.dp))
                     }
-                    Text(if (video.completed) "Просмотрено" else if (video.progressMs > 0L) "Продолжить" else "Смотреть", color = Color(0xffc2c7d8))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${itemIndex + 1}", color = Color(0xffb7a7ff), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.width(46.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(if (collection.isAlbum && !collection.forceCollection) "Видео ${itemIndex + 1}" else video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(4.dp)); Text(formatDuration(video.durationSec), color = Color(0xffc2c7d8))
+                        }
+                        Text(if (video.completed) "Просмотрено" else if (video.progressMs > 0L) "Продолжить" else "Смотреть", color = Color(0xffc2c7d8))
+                    }
                 }
             }
         }
@@ -426,6 +560,7 @@ private fun qrBitmap(text: String): Bitmap {
 }
 
 private fun videoKey(video: VideoCard): String = "${video.chatId}:${video.messageId}"
+private fun sourcePostKey(video: VideoCard): String = if (video.albumId != 0L) "${video.chatId}:album:${video.albumId}" else videoKey(video)
 
 private object ThumbnailCache {
     private val cache = LruCache<String, Bitmap>(24)
@@ -449,9 +584,13 @@ private fun formatDuration(seconds: Int): String {
     val lifecycleOwner = LocalLifecycleOwner.current
     var controlsVisible by remember { mutableStateOf(true) }
     var playerError by remember { mutableStateOf<String?>(null) }
+    var showFavoritePrompt by remember { mutableStateOf(false) }
+    var favoriteTarget by remember { mutableStateOf<VideoCard?>(null) }
+    var resumeAfterFavorite by remember { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var resumeAfterStop by remember { mutableStateOf(true) }
     val autoAdvance by session.autoAdvance.collectAsStateWithLifecycle()
+    val favoriteKeys by session.favoriteKeys.collectAsStateWithLifecycle()
     val currentAutoAdvance by rememberUpdatedState(autoAdvance)
     val player = remember("${request.video.chatId}:${request.video.messageId}:${request.video.fileId}") { ExoPlayer.Builder(context).build().apply {
         setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
@@ -506,7 +645,12 @@ private fun formatDuration(seconds: Int): String {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { viewContext ->
-                PlayerView(viewContext).apply {
+                TvPlayerView(viewContext) {
+                    favoriteTarget = request.video
+                    resumeAfterFavorite = player.playWhenReady
+                    player.pause()
+                    showFavoritePrompt = true
+                }.apply {
                     playerView = this
                     this.player = player
                     useController = true
@@ -533,5 +677,38 @@ private fun formatDuration(seconds: Int): String {
         AnimatedVisibility(visible = controlsVisible, enter = fadeIn(tween(160)), exit = fadeOut(tween(220)), modifier = Modifier.align(Alignment.TopCenter)) {
             Text(request.video.title, color = Color.White, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 34.dp).padding(horizontal = 230.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        if (showFavoritePrompt) {
+            val target = favoriteTarget ?: request.video
+            val targetIsFavorite = favoriteKeys.contains(videoKey(target))
+            AlertDialog(
+                onDismissRequest = { showFavoritePrompt = false; favoriteTarget = null; if (resumeAfterFavorite) player.playWhenReady = true },
+                title = { Text(if (targetIsFavorite) "Удалить из избранного?" else "Добавить в избранное?") },
+                text = { Text(target.title) },
+                confirmButton = { TextButton(onClick = { session.toggleFavorite(target); showFavoritePrompt = false; favoriteTarget = null; if (resumeAfterFavorite) player.playWhenReady = true }) { Text("Да") } },
+                dismissButton = { TextButton(onClick = { showFavoritePrompt = false; favoriteTarget = null; if (resumeAfterFavorite) player.playWhenReady = true }) { Text("Отмена") } },
+            )
+        }
+    }
+}
+
+@androidx.media3.common.util.UnstableApi
+private class TvPlayerView(context: android.content.Context, private val onLongCenter: () -> Unit) : PlayerView(context) {
+    private var longCenterHandled = false
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_CENTER) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
+                if (!longCenterHandled) {
+                    longCenterHandled = true
+                    onLongCenter()
+                }
+                return true
+            }
+            if (event.action == android.view.KeyEvent.ACTION_UP && longCenterHandled) {
+                longCenterHandled = false
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 }

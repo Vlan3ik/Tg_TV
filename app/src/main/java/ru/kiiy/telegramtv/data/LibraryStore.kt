@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 data class SavedWatchProgress(val positionMs: Long, val completed: Boolean, val lastViewedAt: Long = 0L)
 
 /** Local metadata and progress store. Telegram media itself is never persisted here. */
-class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 8) {
+class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 9) {
     private val writeExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -26,6 +26,7 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
         db.execSQL("CREATE INDEX videos_by_folder ON videos(folder_id, published_at DESC)")
         db.execSQL("CREATE TABLE video_folders (folder_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(folder_id, chat_id, message_id))")
         db.execSQL("CREATE INDEX video_folders_by_video ON video_folders(chat_id, message_id)")
+        db.execSQL("CREATE TABLE favorites (account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY(account_id, chat_id, message_id))")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -43,6 +44,7 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
         if (oldVersion < 6) db.execSQL("ALTER TABLE videos ADD COLUMN source_caption TEXT")
         if (oldVersion < 7) db.execSQL("ALTER TABLE videos ADD COLUMN album_caption TEXT")
         if (oldVersion < 8) db.execSQL("ALTER TABLE videos ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 9) db.execSQL("CREATE TABLE IF NOT EXISTS favorites (account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY(account_id, chat_id, message_id))")
     }
 
     @Synchronized fun upsert(video: VideoCard) {
@@ -125,6 +127,23 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
         writeExecutor.execute {
             synchronized(this) {
                 writableDatabase.update("videos", ContentValues().apply { put("pinned", if (pinned) 1 else 0) }, "chat_id=? AND message_id=?", arrayOf(chatId.toString(), messageId.toString()))
+            }
+        }
+    }
+
+    @Synchronized fun loadFavoriteKeys(accountId: Long): Set<String> = readableDatabase.query(
+        "favorites", arrayOf("chat_id", "message_id"), "account_id=?", arrayOf(accountId.toString()), null, null, "added_at DESC",
+    ).use { cursor ->
+        buildSet { while (cursor.moveToNext()) add("${cursor.getLong(0)}:${cursor.getLong(1)}") }
+    }
+
+    fun setFavorite(accountId: Long, chatId: Long, messageId: Long, favorite: Boolean) {
+        writeExecutor.execute {
+            synchronized(this) {
+                if (favorite) writableDatabase.insertWithOnConflict("favorites", null, ContentValues().apply {
+                    put("account_id", accountId); put("chat_id", chatId); put("message_id", messageId); put("added_at", System.currentTimeMillis())
+                }, SQLiteDatabase.CONFLICT_IGNORE)
+                else writableDatabase.delete("favorites", "account_id=? AND chat_id=? AND message_id=?", arrayOf(accountId.toString(), chatId.toString(), messageId.toString()))
             }
         }
     }

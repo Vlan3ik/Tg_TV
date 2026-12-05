@@ -17,12 +17,20 @@ val apiId = credential("TG_API_ID")
 val apiHash = credential("TG_API_HASH")
 val folderInviteLink = credential("TG_FOLDER_INVITE_LINK")
 
+// Optional small APK for a physical TV; omit to keep the universal build.
+val targetAbi = providers.gradleProperty("targetAbi").orNull?.trim()?.also {
+    require(it in setOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")) {
+        "Unsupported targetAbi: " + it
+    }
+}
+
 android {
     namespace = "ru.kiiy.telegramtv"
     compileSdk = 35
 
     defaultConfig {
         applicationId = "ru.kiiy.telegramtv"
+        targetAbi?.let { selectedAbi -> ndk { abiFilters += selectedAbi } }
         minSdk = 26
         targetSdk = 35
         versionCode = 1

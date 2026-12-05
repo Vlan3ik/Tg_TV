@@ -1,5 +1,7 @@
 package ru.kiiy.telegramtv.data
 
+import java.util.Locale
+
 data class VideoCard(
     val chatId: Long,
     val messageId: Long,
@@ -25,15 +27,47 @@ data class VideoCollection(
     val channel: String,
     val items: List<VideoCard>,
     val episodeSummary: String? = null,
+    val forceCollection: Boolean = false,
+    val sourcePosts: List<VideoCollection> = emptyList(),
 ) {
     val cover: VideoCard get() = items.first()
-    val isAlbum: Boolean get() = cover.albumId != 0L
+    val isAlbum: Boolean get() = forceCollection || cover.albumId != 0L
+}
+
+data class VideoPlaylist(val key: String, val title: String, val channel: String, val posts: List<VideoCollection>) {
+    fun asCollection(): VideoCollection = VideoCollection(
+        key = key,
+        title = title,
+        channel = channel,
+        items = posts.flatMap { it.items }.sortedBy { it.messageId },
+        episodeSummary = "${posts.size} публикации",
+        forceCollection = true,
+        sourcePosts = posts,
+    )
 }
 
 data class AlbumCaptionPart(val messageId: Long, val text: String)
 
 fun latestAlbumCaption(current: AlbumCaptionPart?, incoming: AlbumCaptionPart): AlbumCaptionPart =
     if (current == null || incoming.messageId >= current.messageId) incoming else current
+
+fun groupSeriesPlaylists(collections: List<VideoCollection>): List<VideoPlaylist> = collections
+    .mapNotNull { collection ->
+        val normalized = canonicalSeriesTitle(collection.title)
+        if (normalized.isBlank() || collection.items.none { !it.sourceCaption.isNullOrBlank() || !it.albumCaption.isNullOrBlank() }) null else normalized to collection
+    }
+    .groupBy({ it.first.lowercase(Locale.ROOT) to it.second.cover.chatId }, { it.second })
+    .mapNotNull { (key, posts) ->
+        if (posts.size < 2) null else VideoPlaylist("playlist:${key.second}:${key.first}", posts.first().let { canonicalSeriesTitle(it.title) }, posts.first().channel, posts.sortedBy { it.items.minOf { item -> item.messageId } })
+    }
+    .sortedBy { it.title }
+
+private fun canonicalSeriesTitle(value: String): String = value
+    .replace(Regex("\\b\\d{1,2}[./-]\\d{1,2}[./-]\\d{2,4}\\b"), " ")
+    .replace(Regex("(?i)\\b(?:2160p|1440p|1080p|720p|480p|4k|web[- ]?dl|hdtv)\\b"), " ")
+    .replace(Regex("(?i)\\b(?:серии?|эпизоды?|часть)\\s*\\d+(?:\\s*[-–—+]\\s*\\d+)*"), " ")
+    .replace(Regex("\\s+"), " ")
+    .trim(' ', '·', '-', '–', '—')
 
 fun groupVideoCollections(videos: List<VideoCard>): List<VideoCollection> = videos
     .groupBy { video -> if (video.albumId > 0L) "album:${video.chatId}:${video.albumId}" else "video:${video.chatId}:${video.messageId}" }
