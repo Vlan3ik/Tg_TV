@@ -45,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -93,6 +94,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
 import ru.kiiy.telegramtv.data.VideoCard
+import ru.kiiy.telegramtv.data.VideoCollection
+import ru.kiiy.telegramtv.data.groupVideoCollections
 import ru.kiiy.telegramtv.td.LoginState
 import ru.kiiy.telegramtv.td.TdSession
 import ru.kiiy.telegramtv.TelegramVideoViewModel
@@ -172,16 +175,23 @@ private fun qrBitmap(text: String): Bitmap {
     val thumbnailPaths by session.thumbnailPaths.collectAsStateWithLifecycle()
     val lastPlayedKey by session.lastPlayedKey.collectAsStateWithLifecycle()
     val loginState by session.login.collectAsStateWithLifecycle()
+    val openedCollectionKey by session.openedCollectionKey.collectAsStateWithLifecycle()
     var showFolderChooser by remember { mutableStateOf(false) }
     LaunchedEffect(videos, loginState) {
         if (loginState == LoginState.Ready) videos.mapNotNull { it.thumbnailFileId }.distinct().take(36).forEach(session::loadThumbnail)
     }
     val selectedFolderTitle = folders.firstOrNull { it.id == selectedFolderId }?.title
-    val continueWatching = videos.filter { it.progressMs > 0 && !it.completed }.sortedByDescending { it.lastViewedAt }
-    val newVideos = videos.filter { it.progressMs <= 0L && !it.completed }
+    val allCollections = groupVideoCollections(videos)
+    val continueCollections = allCollections.filter { collection -> collection.items.any { it.progressMs > 0L && !it.completed } }
+    val newCollections = allCollections.filter { collection -> collection.items.any { it.progressMs <= 0L && !it.completed } }
     val folderButtonFocus = remember { FocusRequester() }
     BackHandler(enabled = showFolderChooser) { showFolderChooser = false }
     LaunchedEffect(showFolderChooser) { if (!showFolderChooser) folderButtonFocus.requestFocus() }
+    val openedCollection = openedCollectionKey?.let { key -> allCollections.firstOrNull { it.key == key } }
+    if (openedCollection != null) {
+        CollectionScreen(openedCollection, session, session::closeCollection)
+        return
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(Color(0xff101010)),
         contentPadding = PaddingValues(top = 30.dp, bottom = 40.dp),
@@ -202,10 +212,10 @@ private fun qrBitmap(text: String): Bitmap {
         } else if ((catalogState is ru.kiiy.telegramtv.td.CatalogState.Error || catalogState is ru.kiiy.telegramtv.td.CatalogState.Empty) && videos.isEmpty()) {
             item(key = "empty") { EmptyLibrary(diagnostic, session::refresh) }
         }
-        if (continueWatching.isNotEmpty()) item(key = "continue") { VideoRow("Продолжить просмотр", continueWatching, thumbnailPaths, session::play, session::loadMoreAll, lastPlayedKey) }
-        item(key = "new") { VideoRow("Новые и непросмотренные", newVideos, thumbnailPaths, session::play, session::loadMoreAll, lastPlayedKey) }
+        if (continueCollections.isNotEmpty()) item(key = "continue") { VideoRow("Продолжить просмотр", continueCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey) }
+        item(key = "new") { VideoRow("Новые и непросмотренные", newCollections, thumbnailPaths, session::play, { session.openCollection(it.key) }, session::loadMoreAll, lastPlayedKey) }
         videos.groupBy { it.channel }.forEach { (channel, items) ->
-            item(key = "channel:$channel") { VideoRow(channel, items, thumbnailPaths, session::play, { session.loadMoreChannel(channel) }, lastPlayedKey) }
+            item(key = "channel:$channel") { VideoRow(channel, groupVideoCollections(items), thumbnailPaths, session::play, { session.openCollection(it.key) }, { session.loadMoreChannel(channel) }, lastPlayedKey) }
         }
     }
 }
@@ -229,25 +239,32 @@ private fun qrBitmap(text: String): Bitmap {
     }
 }
 
-@Composable private fun VideoRow(title: String, videos: List<VideoCard>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onReachEnd: () -> Unit, lastPlayedKey: String? = null) {
+@Composable private fun VideoRow(title: String, collections: List<VideoCollection>, thumbnailPaths: Map<Int, String>, onPlay: (VideoCard) -> Unit, onOpenCollection: (VideoCollection) -> Unit, onReachEnd: () -> Unit, lastPlayedKey: String? = null) {
     val listState = rememberLazyListState()
-    LaunchedEffect(listState, videos.size) {
+    LaunchedEffect(listState, collections.size) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
             .collectLatest { lastIndex ->
-                if (videos.isNotEmpty() && lastIndex >= videos.lastIndex - 2) onReachEnd()
+                if (collections.isNotEmpty() && lastIndex >= collections.lastIndex - 2) onReachEnd()
             }
     }
     Column(Modifier.padding(top = 22.dp)) {
         Text(title, color = Color.White, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 54.dp))
         LazyRow(state = listState, contentPadding = PaddingValues(horizontal = 54.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            itemsIndexed(videos, key = { _, video -> "${video.chatId}:${video.messageId}" }) { _, video ->
-                VideoTile(video, onPlay, thumbnailPaths[video.thumbnailFileId], videoKey(video) == lastPlayedKey && (title.startsWith("Продолжить") || title.startsWith("Новые")))
+            itemsIndexed(collections, key = { _, collection -> collection.key }) { _, collection ->
+                VideoTile(
+                    video = collection.cover,
+                    onPlay = { if (collection.isAlbum) onOpenCollection(collection) else onPlay(collection.cover) },
+                    thumbnailPath = thumbnailPaths[collection.cover.thumbnailFileId],
+                    requestInitialFocus = collection.items.any { videoKey(it) == lastPlayedKey } && (title.startsWith("Продолжить") || title.startsWith("Новые")),
+                    collectionSize = collection.items.size,
+                    displayTitle = collection.title,
+                )
             }
         }
     }
 }
 
-@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null, requestInitialFocus: Boolean = false) {
+@Composable private fun VideoTile(video: VideoCard, onPlay: (VideoCard) -> Unit, thumbnailPath: String? = null, requestInitialFocus: Boolean = false, collectionSize: Int = 1, displayTitle: String = video.title) {
     var focused by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(requestInitialFocus) { if (requestInitialFocus) focusRequester.requestFocus() }
@@ -274,9 +291,10 @@ private fun qrBitmap(text: String): Bitmap {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(38.dp).clip(CircleShape).background(Color.White.copy(alpha = .18f)), Alignment.Center) { Text("▶", color = Color.White) }
                     Spacer(Modifier.width(10.dp)); Text(formatDuration(video.durationSec), color = Color(0xffe6e9f4), style = MaterialTheme.typography.labelMedium)
+                    if (collectionSize > 1) { Spacer(Modifier.width(12.dp)); Text("$collectionSize видео", color = Color.White, style = MaterialTheme.typography.labelMedium) }
                 }
                 Spacer(Modifier.weight(1f))
-                Text(video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                Text(displayTitle, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(6.dp)); Text(video.channel, color = Color(0xffc2c7d8), style = MaterialTheme.typography.labelMedium)
                 if (progress > 0f) {
                     Spacer(Modifier.height(9.dp))
@@ -286,6 +304,70 @@ private fun qrBitmap(text: String): Bitmap {
                 }
             }
         }
+    }
+}
+
+@Composable private fun CollectionScreen(collection: VideoCollection, session: TdSession, close: () -> Unit) {
+    BackHandler { close() }
+    val focusRequester = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    val lastPlayedKey by session.lastPlayedKey.collectAsStateWithLifecycle()
+    val resumeVideo = collection.items.filter { it.progressMs > 0L && !it.completed }.maxByOrNull { it.lastViewedAt } ?: collection.items.first()
+    val autoAdvance by session.autoAdvance.collectAsStateWithLifecycle()
+    var showDescription by remember { mutableStateOf(false) }
+    val fullDescription = collection.items.mapNotNull { (it.sourceCaption ?: it.albumCaption)?.takeIf(String::isNotBlank) }.distinct().joinToString("\n\n")
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().background(Color(0xff101010)),
+        state = listState,
+        contentPadding = PaddingValues(horizontal = 54.dp, vertical = 34.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text(if (collection.isAlbum) "Альбом · ${collection.channel}" else collection.channel, color = Color.White, style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.height(8.dp))
+            Text(collection.title, color = Color(0xffc2c7d8), maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (fullDescription.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { showDescription = !showDescription }) { Text(if (showDescription) "Скрыть описание" else "Описание") }
+                if (showDescription) Text(fullDescription, color = Color(0xffc2c7d8), modifier = Modifier.padding(top = 8.dp))
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { session.play(resumeVideo, collection.items, collection.items.indexOf(resumeVideo)) }, modifier = Modifier.focusRequester(focusRequester)) {
+                    Text(if (resumeVideo.progressMs > 0L && !resumeVideo.completed) "Продолжить" else "Смотреть")
+                }
+                Button(onClick = session::toggleAutoAdvance) { Text(if (autoAdvance) "Автовоспроизведение: вкл" else "Автовоспроизведение: выкл") }
+            }
+        }
+        items(collection.items, key = { videoKey(it) }) { video ->
+            val itemFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(lastPlayedKey, videoKey(video)) {
+                if (lastPlayedKey == videoKey(video)) itemFocusRequester.requestFocus()
+            }
+            var focused by remember { mutableStateOf(false) }
+            Card(
+                modifier = Modifier.fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused }
+                    .focusRequester(itemFocusRequester)
+                    .focusable()
+                    .clickable { session.play(video, collection.items, collection.items.indexOf(video)) },
+                colors = CardDefaults.cardColors(containerColor = Color(0xff171b27)),
+                border = if (focused) BorderStroke(3.dp, Color(0xffb7a7ff)) else null,
+            ) {
+                Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${collection.items.indexOf(video) + 1}", color = Color(0xffb7a7ff), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.width(46.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(if (collection.isAlbum) "Видео ${collection.items.indexOf(video) + 1}" else video.title, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(4.dp)); Text(formatDuration(video.durationSec), color = Color(0xffc2c7d8))
+                    }
+                    Text(if (video.completed) "Просмотрено" else if (video.progressMs > 0L) "Продолжить" else "Смотреть", color = Color(0xffc2c7d8))
+                }
+            }
+        }
+    }
+    LaunchedEffect(collection.key, lastPlayedKey) {
+        val index = collection.items.indexOfFirst { videoKey(it) == lastPlayedKey }
+        if (index >= 0) listState.scrollToItem(index + 1) else focusRequester.requestFocus()
     }
 }
 
@@ -315,7 +397,9 @@ private fun formatDuration(seconds: Int): String {
     var playerError by remember { mutableStateOf<String?>(null) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var resumeAfterStop by remember { mutableStateOf(true) }
-    val player = remember(request.video.fileId) { ExoPlayer.Builder(context).build().apply {
+    val autoAdvance by session.autoAdvance.collectAsStateWithLifecycle()
+    val currentAutoAdvance by rememberUpdatedState(autoAdvance)
+    val player = remember("${request.video.chatId}:${request.video.messageId}:${request.video.fileId}") { ExoPlayer.Builder(context).build().apply {
         setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         val source = ProgressiveMediaSource.Factory(TdRangeDataSource.Factory(session, request.video.fileId)).createMediaSource(MediaItem.fromUri("td://${request.video.fileId}"))
         setMediaSource(source); prepare(); playWhenReady = true; seekTo(request.positionMs)
@@ -324,7 +408,10 @@ private fun formatDuration(seconds: Int): String {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) { playerError = "Не удалось воспроизвести поток" }
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED && player.duration > 0) session.saveProgress(request.video, player.duration, player.duration)
+                if (state == Player.STATE_ENDED && player.duration > 0) {
+                    session.saveProgress(request.video, player.duration, player.duration)
+                    if (currentAutoAdvance) session.playNext()
+                }
             }
         }
         player.addListener(listener)
@@ -357,6 +444,7 @@ private fun formatDuration(seconds: Int): String {
         }
     }
     DisposableEffect(player) { onDispose { if (player.duration > 0) session.saveProgress(request.video, player.currentPosition, player.duration); player.release() } }
+    LaunchedEffect(request.video.chatId, request.video.messageId) { playerError = null; controlsVisible = true }
     BackHandler {
         if (controlsVisible) { playerView?.hideController(); controlsVisible = false }
         else { if (player.duration > 0) session.saveProgress(request.video, player.currentPosition, player.duration); close() }
@@ -373,6 +461,7 @@ private fun formatDuration(seconds: Int): String {
                     requestFocus()
                 }
             },
+            update = { it.player = player },
             modifier = Modifier.fillMaxSize(),
         )
         if (playerError != null) {
@@ -382,7 +471,7 @@ private fun formatDuration(seconds: Int): String {
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Button(onClick = { playerError = null; player.prepare(); player.playWhenReady = true }) { Text("Повторить") }
-                        Button(onClick = close) { Text("Назад") }
+                        Button(onClick = close) { Text("Закрыть") }
                     }
                 }
             }

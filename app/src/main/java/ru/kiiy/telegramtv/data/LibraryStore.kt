@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 data class SavedWatchProgress(val positionMs: Long, val completed: Boolean, val lastViewedAt: Long = 0L)
 
 /** Local metadata and progress store. Telegram media itself is never persisted here. */
-class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 4) {
+class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.db", null, 7) {
     private val writeExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -19,6 +19,7 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
             file_id INTEGER NOT NULL, thumbnail_file_id INTEGER, folder_id INTEGER,
             watch_state TEXT NOT NULL DEFAULT 'NEW', position_ms INTEGER NOT NULL DEFAULT 0,
             completed INTEGER NOT NULL DEFAULT 0, last_started_at INTEGER,
+            album_id INTEGER NOT NULL DEFAULT 0, source_caption TEXT, album_caption TEXT,
             last_viewed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, message_id))""")
         db.execSQL("CREATE INDEX videos_by_published ON videos(published_at DESC)")
         db.execSQL("CREATE INDEX videos_by_state ON videos(watch_state, last_viewed_at DESC)")
@@ -38,6 +39,9 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
             db.execSQL("CREATE INDEX IF NOT EXISTS video_folders_by_video ON video_folders(chat_id, message_id)")
             db.execSQL("INSERT OR IGNORE INTO video_folders(folder_id, chat_id, message_id) SELECT folder_id, chat_id, message_id FROM videos WHERE folder_id IS NOT NULL")
         }
+        if (oldVersion < 5) db.execSQL("ALTER TABLE videos ADD COLUMN album_id INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 6) db.execSQL("ALTER TABLE videos ADD COLUMN source_caption TEXT")
+        if (oldVersion < 7) db.execSQL("ALTER TABLE videos ADD COLUMN album_caption TEXT")
     }
 
     @Synchronized fun upsert(video: VideoCard) {
@@ -47,6 +51,9 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
             put("published_at", video.publishedAt); put("duration_sec", video.durationSec)
             put("file_id", video.fileId); putNullable("thumbnail_file_id", video.thumbnailFileId)
             putNullable("folder_id", video.folderId)
+            put("album_id", video.albumId)
+            putNullable("source_caption", video.sourceCaption)
+            putNullable("album_caption", video.albumCaption)
         }
         writableDatabase.insertWithOnConflict("videos", null, values, SQLiteDatabase.CONFLICT_IGNORE)
         writableDatabase.update("videos", values, "chat_id=? AND message_id=?", arrayOf(video.chatId.toString(), video.messageId.toString()))
@@ -66,7 +73,7 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
 
     @Synchronized fun loadVideos(folderId: Int?): List<VideoCard> = readableDatabase.query(
         "videos",
-        arrayOf("chat_id", "message_id", "channel_title", "title", "published_at", "duration_sec", "file_id", "thumbnail_file_id", "folder_id", "position_ms", "completed", "last_viewed_at"),
+        arrayOf("chat_id", "message_id", "channel_title", "title", "published_at", "duration_sec", "file_id", "thumbnail_file_id", "folder_id", "position_ms", "completed", "last_viewed_at", "album_id", "source_caption", "album_caption"),
         folderId?.let { "EXISTS (SELECT 1 FROM video_folders vf WHERE vf.folder_id=? AND vf.chat_id=videos.chat_id AND vf.message_id=videos.message_id)" }, folderId?.let { arrayOf(it.toString()) }, null, null, "published_at DESC",
     ).use { cursor ->
         buildList {
@@ -74,7 +81,7 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
                 chatId = cursor.getLong(0), messageId = cursor.getLong(1), channel = cursor.getString(2),
                 title = cursor.getString(3), publishedAt = cursor.getLong(4), durationSec = cursor.getInt(5),
                 fileId = cursor.getInt(6), thumbnailFileId = cursor.getIntOrNull(7), folderId = folderId ?: cursor.getIntOrNull(8),
-                progressMs = cursor.getLong(9), completed = cursor.getInt(10) != 0, lastViewedAt = cursor.getLong(11),
+                progressMs = cursor.getLong(9), completed = cursor.getInt(10) != 0, lastViewedAt = cursor.getLong(11), albumId = cursor.getLong(12), sourceCaption = cursor.getStringOrNull(13), albumCaption = cursor.getStringOrNull(14),
             ))
         }
     }
@@ -103,6 +110,14 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
         writeExecutor.execute { synchronized(this) { writableDatabase.delete("videos", "chat_id=? AND message_id=?", arrayOf(chatId.toString(), messageId.toString())) } }
     }
 
+    fun updateAlbumCaption(chatId: Long, albumId: Long, caption: String) {
+        writeExecutor.execute {
+            synchronized(this) {
+                writableDatabase.update("videos", ContentValues().apply { put("album_caption", caption) }, "chat_id=? AND album_id=?", arrayOf(chatId.toString(), albumId.toString()))
+            }
+        }
+    }
+
     override fun close() {
         writeExecutor.shutdown()
         try { writeExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
@@ -110,5 +125,7 @@ class LibraryStore(context: Context) : SQLiteOpenHelper(context, "video-library.
     }
 
     private fun ContentValues.putNullable(key: String, value: Int?) { if (value == null) putNull(key) else put(key, value) }
+    private fun ContentValues.putNullable(key: String, value: String?) { if (value == null) putNull(key) else put(key, value) }
     private fun android.database.Cursor.getIntOrNull(index: Int): Int? = if (isNull(index)) null else getInt(index)
+    private fun android.database.Cursor.getStringOrNull(index: Int): String? = if (isNull(index)) null else getString(index)
 }

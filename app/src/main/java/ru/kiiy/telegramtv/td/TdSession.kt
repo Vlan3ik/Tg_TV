@@ -16,6 +16,8 @@ import org.drinkless.tdlib.TdApi
 import ru.kiiy.telegramtv.BuildConfig
 import ru.kiiy.telegramtv.data.VideoCard
 import ru.kiiy.telegramtv.data.LibraryStore
+import ru.kiiy.telegramtv.data.AlbumCaptionPart
+import ru.kiiy.telegramtv.data.latestAlbumCaption
 import ru.kiiy.telegramtv.player.RangeCoverage
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -58,16 +60,26 @@ class TdSession(private val context: Context) {
     val diagnostic: StateFlow<String> = _diagnostic.asStateFlow()
     private val _catalogState = MutableStateFlow<CatalogState>(CatalogState.Idle)
     val catalogState: StateFlow<CatalogState> = _catalogState.asStateFlow()
-    data class PlayRequest(val video: VideoCard, val positionMs: Long)
+    data class PlayRequest(
+        val video: VideoCard,
+        val positionMs: Long,
+        val queue: List<VideoCard> = listOf(video),
+        val index: Int = 0,
+    )
     private val _playRequest = MutableStateFlow<PlayRequest?>(null)
     val playRequest: StateFlow<PlayRequest?> = _playRequest.asStateFlow()
     private val _lastPlayedKey = MutableStateFlow<String?>(null)
     val lastPlayedKey: StateFlow<String?> = _lastPlayedKey.asStateFlow()
+    private val _openedCollectionKey = MutableStateFlow<String?>(null)
+    val openedCollectionKey: StateFlow<String?> = _openedCollectionKey.asStateFlow()
+    private val _autoAdvance = MutableStateFlow(preferences.getBoolean("auto_advance", false))
+    val autoAdvance: StateFlow<Boolean> = _autoAdvance.asStateFlow()
     private var requestedFileId: Int? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateLock = Any()
     private val videoLock = Any()
     private val chats = linkedMapOf<Long, String>()
+    private val albumCaptions = mutableMapOf<Pair<Long, Long>, AlbumCaptionPart>()
     private data class HistoryCursor(
         var oldestMessageId: Long = 0L,
         var hasMore: Boolean = true,
@@ -210,6 +222,7 @@ class TdSession(private val context: Context) {
         synchronized(stateLock) {
             chats.clear()
             historyCursors.clear()
+            albumCaptions.clear()
         }
         _videos.value = emptyList()
         loadCachedCatalog(folder.id)
@@ -385,7 +398,14 @@ class TdSession(private val context: Context) {
         client?.send(TdApi.GetChatHistory(chatId, fromMessageId, 0, 50, false), { result ->
             if (!isCurrent(_selectedFolderId.value ?: return@send, generation)) return@send
             if (result is TdApi.Messages) {
-                val mapped = result.messages.mapNotNull { message -> videoFrom(message, title) }
+                result.messages.forEach { message ->
+                    messageCaption(message)?.let { caption ->
+                        if (message.mediaAlbumId != 0L) rememberAlbumCaption(message, caption)
+                    }
+                }
+                val mapped = result.messages.mapNotNull { message ->
+                    videoFrom(message, title, synchronized(stateLock) { albumCaptions[message.chatId to message.mediaAlbumId]?.text })
+                }
                 if (!isCurrent(_selectedFolderId.value ?: return@send, generation)) return@send
                 mapped.forEach { library.upsert(it) }
                 Log.i("TgVideoTv", "sync: chat=$chatId messages=${result.messages.size} videos=${mapped.size}")
@@ -411,7 +431,10 @@ class TdSession(private val context: Context) {
     private fun onNewMessage(message: TdApi.Message) {
         val folderId = _selectedFolderId.value ?: return
         val title = synchronized(stateLock) { chats[message.chatId] } ?: return
-        val video = videoFrom(message, title) ?: return
+        messageCaption(message)?.let { caption ->
+            if (message.mediaAlbumId != 0L) rememberAlbumCaption(message, caption)
+        }
+        val video = videoFrom(message, title, synchronized(stateLock) { albumCaptions[message.chatId to message.mediaAlbumId]?.text }) ?: return
         if (video.folderId != folderId) return
         library.upsert(video)
         synchronized(videoLock) {
@@ -419,17 +442,86 @@ class TdSession(private val context: Context) {
                 .sortedByDescending { it.publishedAt }
         }
     }
-    private fun videoFrom(message: TdApi.Message, channel: String): VideoCard? {
-        val content = message.content as? TdApi.MessageVideo ?: return null
-        val video = content.video
+    private fun videoFrom(message: TdApi.Message, channel: String, albumCaption: String? = null): VideoCard? {
+        val media = when (val content = message.content) {
+            is TdApi.MessageVideo -> VideoMedia(
+                caption = content.caption.text,
+                fileName = content.video.fileName,
+                fileId = content.video.video.id,
+                thumbnailFileId = content.video.thumbnail?.file?.id,
+                durationSec = content.video.duration,
+            )
+            is TdApi.MessageDocument -> {
+                val document = content.document
+                val isVideo = document.mimeType.startsWith("video/", ignoreCase = true) ||
+                    document.fileName.substringAfterLast('.', "").lowercase() in setOf("mp4", "mkv", "webm", "mov", "avi", "m4v")
+                if (!isVideo) return null
+                VideoMedia(
+                    caption = content.caption.text,
+                    fileName = document.fileName,
+                    fileId = document.document.id,
+                    thumbnailFileId = document.thumbnail?.file?.id,
+                    durationSec = 0,
+                )
+            }
+            else -> return null
+        }
         val saved = library.progress(message.chatId, message.id)
-        Log.i("TgVideoTv", "video: chat=${message.chatId} message=${message.id} videoFile=${video.video.id} thumbnailFile=${video.thumbnail?.file?.id}")
-        return VideoCard(message.chatId, message.id, channel, ru.kiiy.telegramtv.data.VideoTitleFormatter.title(content.caption.text, null, null, video.fileName, channel, publishedDate(message.date)), message.date.toLong() * 1000, video.duration, video.video.id, saved?.positionMs ?: 0L, saved?.completed ?: false, video.thumbnail?.file?.id, _selectedFolderId.value, saved?.lastViewedAt ?: 0L)
+        return VideoCard(
+            chatId = message.chatId,
+            messageId = message.id,
+            channel = channel,
+            title = ru.kiiy.telegramtv.data.VideoTitleFormatter.title(media.caption, null, null, media.fileName, channel, publishedDate(message.date)),
+            publishedAt = message.date.toLong() * 1000,
+            durationSec = media.durationSec,
+            fileId = media.fileId,
+            progressMs = saved?.positionMs ?: 0L,
+            completed = saved?.completed ?: false,
+            thumbnailFileId = media.thumbnailFileId,
+            folderId = _selectedFolderId.value,
+            lastViewedAt = saved?.lastViewedAt ?: 0L,
+            albumId = message.mediaAlbumId,
+            sourceCaption = media.caption.takeIf { it.isNotBlank() },
+            albumCaption = albumCaption,
+        )
+    }
+
+    private data class VideoMedia(
+        val caption: String,
+        val fileName: String,
+        val fileId: Int,
+        val thumbnailFileId: Int?,
+        val durationSec: Int,
+    )
+
+    private fun messageCaption(message: TdApi.Message): String? = when (val content = message.content) {
+        is TdApi.MessageVideo -> content.caption.text.takeIf { it.isNotBlank() }
+        is TdApi.MessageDocument -> content.caption.text.takeIf { it.isNotBlank() }
+        is TdApi.MessagePhoto -> content.caption.text.takeIf { it.isNotBlank() }
+        else -> null
+    }
+
+    private fun rememberAlbumCaption(message: TdApi.Message, caption: String) {
+        val changed = synchronized(stateLock) {
+            val key = message.chatId to message.mediaAlbumId
+            val previous = albumCaptions[key]
+            val next = latestAlbumCaption(previous, AlbumCaptionPart(message.id, caption))
+            albumCaptions[key] = next
+            previous?.text != next.text
+        }
+        if (changed) {
+            library.updateAlbumCaption(message.chatId, message.mediaAlbumId, caption)
+            synchronized(videoLock) {
+                _videos.value = _videos.value.map { video ->
+                    if (video.chatId == message.chatId && video.albumId == message.mediaAlbumId) video.copy(albumCaption = caption) else video
+                }
+            }
+        }
     }
 
     private fun publishedDate(unixSeconds: Int): String = DateTimeFormatter.ofPattern("dd.MM.yyyy")
         .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(unixSeconds.toLong()))
-    fun play(video: VideoCard) {
+    fun play(video: VideoCard, queue: List<VideoCard> = listOf(video), index: Int = 0) {
         // Do not pre-download media here. The Media3 DataSource owns the current range;
         // this keeps a single TDLib download owner and prevents duplicate native requests.
         synchronized(thumbnailQueue) {
@@ -448,8 +540,23 @@ class TdSession(private val context: Context) {
         _lastPlayedKey.value = "${video.chatId}:${video.messageId}"
         _diagnostic.value = "Подготавливаем поток…"
         val saved = library.progress(video.chatId, video.messageId)
-        _playRequest.value = PlayRequest(video, if (saved?.completed == true) 0L else saved?.positionMs ?: video.progressMs)
+        _playRequest.value = PlayRequest(video, if (saved?.completed == true) 0L else saved?.positionMs ?: video.progressMs, queue, index.coerceIn(0, queue.lastIndex.coerceAtLeast(0)))
     }
+    fun playNext() {
+        val request = _playRequest.value ?: return
+        if (request.index + 1 < request.queue.size) play(request.queue[request.index + 1], request.queue, request.index + 1)
+    }
+    fun playPrevious() {
+        val request = _playRequest.value ?: return
+        if (request.index > 0) play(request.queue[request.index - 1], request.queue, request.index - 1)
+    }
+    fun toggleAutoAdvance() {
+        val next = !_autoAdvance.value
+        _autoAdvance.value = next
+        preferences.edit().putBoolean("auto_advance", next).apply()
+    }
+    fun openCollection(key: String) { _openedCollectionKey.value = key }
+    fun closeCollection() { _openedCollectionKey.value = null }
     /** Blocks only the Media3 loader thread until TDLib has written this byte window. */
     data class DownloadedRange(val path: String, val size: Long)
     @Synchronized fun downloadRange(fileId: Int, offset: Long, limit: Int): DownloadedRange? {

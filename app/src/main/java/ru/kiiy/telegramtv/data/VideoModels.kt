@@ -13,7 +13,40 @@ data class VideoCard(
     val thumbnailFileId: Int? = null,
     val folderId: Int? = null,
     val lastViewedAt: Long = 0L,
+    val albumId: Long = 0L,
+    val sourceCaption: String? = null,
+    val albumCaption: String? = null,
 )
+
+data class VideoCollection(
+    val key: String,
+    val title: String,
+    val channel: String,
+    val items: List<VideoCard>,
+) {
+    val cover: VideoCard get() = items.first()
+    val isAlbum: Boolean get() = cover.albumId != 0L
+}
+
+data class AlbumCaptionPart(val messageId: Long, val text: String)
+
+fun latestAlbumCaption(current: AlbumCaptionPart?, incoming: AlbumCaptionPart): AlbumCaptionPart =
+    if (current == null || incoming.messageId >= current.messageId) incoming else current
+
+fun groupVideoCollections(videos: List<VideoCard>): List<VideoCollection> = videos
+    .groupBy { video -> if (video.albumId > 0L) "album:${video.chatId}:${video.albumId}" else "video:${video.chatId}:${video.messageId}" }
+    .map { (key, items) ->
+        val ordered = items.sortedBy { it.messageId }
+        VideoCollection(
+            key = key,
+            title = ordered.firstNotNullOfOrNull { VideoTitleFormatter.clean(it.sourceCaption).takeIf(String::isNotBlank) }
+                ?: ordered.firstNotNullOfOrNull { VideoTitleFormatter.clean(it.albumCaption).takeIf(String::isNotBlank) }
+                ?: ordered.first().title,
+            channel = ordered.first().channel,
+            items = ordered,
+        )
+    }
+    .sortedByDescending { it.items.maxOf { item -> item.publishedAt } }
 
 enum class WatchState { NEW, IN_PROGRESS, COMPLETED }
 
