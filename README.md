@@ -10,6 +10,7 @@
 
 [![Android TV](https://img.shields.io/badge/Android%20TV-Android%208%2B-3DDC84?logo=android&logoColor=white)](#требования)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Android-7F52FF?logo=kotlin&logoColor=white)](#как-это-работает)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/Vlan3ik/Tg_TV?style=flat&logo=github&label=Stars)](https://github.com/Vlan3ik/Tg_TV/stargazers)
 
 [Возможности](#возможности) · [Установка](#сборка-и-установка) · [Как это работает](#как-это-работает) · [Ограничения](#статус-и-ограничения) · [Участие](#участие-в-проекте)
@@ -139,4 +140,4 @@ bash gradlew :app:testDebugUnitTest :app:lintDebug
 
 ## Лицензия
 
-Файл лицензии пока не добавлен. Условия повторного использования и распространения проекта не определены; перед использованием обратитесь к автору.
+Исходный код проекта распространяется по лицензии [MIT](LICENSE). При использовании и распространении сохраняйте текст лицензии и уведомление об авторских правах. Сторонние библиотеки и материалы используются на условиях их собственных лицензий.
